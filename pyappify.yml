@@ -1,0 +1,12 @@
+name: "HT_Drive"
+website: "https://github.com/114514670/HT_Drive"
+
+profiles:
+  - name: "release"
+    git_url: "https://github.com/114514670/HT_Drive.git"
+    main_script: "HT_Drive.py"
+    requires_python: "3.12"
+    requirements: "requirements.txt"
+    use_pythonw: true
+    admin: true
+    pip_args: "-i https://mirrors.aliyun.com/pypi/simple"
