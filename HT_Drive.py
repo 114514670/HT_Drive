@@ -1,0 +1,860 @@
+# -*- coding: utf-8 -*-
+r"""
+小地图循迹 LCC (合并版) — 只做三件事:
+  1) 只截屏幕左上角小地图区域, 按色号精确识别: 蓝线 / 灰路 / 玩家箭头
+  2) 识别到什么就叠加层画什么 (原始像素位置, 不做坐标换算)
+  3) 只控 A/D 转向: 箭头方向对齐路线方向; 严格模式额外把车拉回线上
+
+不做的: 智能驾驶 / AEB / AES / AE 标注 / 主画面障碍识别 / 油门刹车
+油门刹车永远归你, 自动只碰 A 和 D 两个键。
+
+色号 (RGB):
+  规划蓝线  15,212,255
+  灰色路网  85,87,85
+  箭头本体  白 255,255,255 -> 黄渐变 (运行时自校准)
+  尾部圆点  最深的黄色 (运行时自校准, 落在尾部凹口里)
+
+开关:
+  平行行驶   关=严格贴线(横向纠偏)   开=只对齐方向, 不拉回车道
+  色号偏移   关=只认完全相同的色号   开=允许每通道 ±1
+  叠加层     把识别结果画在游戏画面上
+"""
+import ctypes
+import ctypes.wintypes as wt
+import math
+import os
+import queue
+import sys
+import threading
+import time
+
+import cv2
+import mss
+import numpy as np
+import tkinter as tk
+
+if getattr(sys, "frozen", False):
+    BASE = os.path.dirname(sys.executable)
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+# 录制数据写到 %APPDATA%\HT_Drive, 更新替换程序目录时不会丢
+DATA_ROOT = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"),
+    "HT_Drive", "驾驶数据")
+
+# ---------------- 色号 ----------------
+RGB_BLUE = (15, 212, 255)
+RGB_GREY = (85, 87, 85)
+RGB_WHITE = (255, 255, 255)
+
+VK = {"a": 0x41, "d": 0x44, "w": 0x57, "s": 0x53, "space": 0x20}
+KEY_ORDER = ("w", "a", "s", "d", "space")
+
+user32 = ctypes.windll.user32
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.SetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowPos.restype = ctypes.c_bool
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.GetAncestor.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, ctypes.c_uint]
+user32.GetForegroundWindow.restype = wt.HWND
+
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+GWL_EXSTYLE = -20
+WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
+WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = 0x08000000, 0x00000080
+
+
+def wrap180(a):
+    while a > 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def bearing(dx, dy):
+    """屏幕坐标(右+ 下+) -> 方位角, 0=正上, +90=右"""
+    return math.degrees(math.atan2(dx, -dy))
+
+
+def color_mask(bgr, rgb, tol=0):
+    """按色号取掩膜; tol=0 时只认完全相同的那一个色号"""
+    b, g, r = int(rgb[2]), int(rgb[1]), int(rgb[0])
+    if tol <= 0:
+        return cv2.inRange(bgr, (b, g, r), (b, g, r))
+    lo = (max(0, b - tol), max(0, g - tol), max(0, r - tol))
+    hi = (min(255, b + tol), min(255, g + tol), min(255, r + tol))
+    return cv2.inRange(bgr, lo, hi)
+
+
+# ---------------- 窗口 ----------------
+def _own_title(t):
+    return ("自驾" in t) or ("LCC" in t) or ("助手" in t)
+
+
+def find_game_window():
+    """优先标题含"异环"的窗口; 否则取客户区最大的可见窗口"""
+    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    cand = []
+
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        t = buf.value
+        if not t or _own_title(t):
+            return True
+        r = wt.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(r))
+        if r.right < 960 or r.bottom < 540:
+            return True
+        cand.append((1 if "异环" in t else 0, r.right * r.bottom, hwnd))
+        return True
+
+    user32.EnumWindows(proc(cb), 0)
+    if not cand:
+        return None
+    cand.sort(reverse=True)
+    return cand[0][2]
+
+
+def client_bbox(hwnd):
+    r = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    p = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(p))
+    return p.x, p.y, r.right, r.bottom
+
+
+def to_front(hwnd):
+    try:
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+# ---------------- 按键 (只允许这五个) ----------------
+_pressed = set()
+_lock = threading.Lock()
+
+
+def key_down(k):
+    with _lock:
+        if k not in _pressed:
+            user32.keybd_event(VK[k], 0, 0, 0)
+            _pressed.add(k)
+
+
+def key_up(k):
+    with _lock:
+        if k in _pressed:
+            user32.keybd_event(VK[k], 0, 2, 0)
+            _pressed.discard(k)
+
+
+def release_steer():
+    key_up("a")
+    key_up("d")
+
+
+def release_all():
+    with _lock:
+        for k in list(_pressed):
+            user32.keybd_event(VK[k], 0, 2, 0)
+        _pressed.clear()
+
+
+class Grab:
+    def __init__(self):
+        self.sct = mss.MSS()
+
+    def roi(self, hwnd, frac_w, frac_h):
+        """只截左上角那块"""
+        bb = client_bbox(hwnd)
+        w, h = bb[2], bb[3]
+        rw, rh = int(w * frac_w), int(h * frac_h)
+        raw = np.array(self.sct.grab({"left": bb[0], "top": bb[1],
+                                      "width": rw, "height": rh}))
+        return raw[:, :, :3], (bb[0], bb[1], rw, rh)
+
+    def close(self):
+        try:
+            self.sct.close()
+        except Exception:
+            pass
+
+
+# ---------------- 小地图感知 ----------------
+class MiniMap:
+    """ROI 内全是色号匹配, 没有任何 HSV 范围/形状阈值"""
+
+    def __init__(self):
+        self.tol = 0
+        self.arrow_rgb = None      # 自校准的尾部圆点色号
+        self.heading = None
+        self._pending = None
+        self._pending_n = 0
+        self.center = (0.0, 0.0)
+        self.radius = 1.0
+
+    # --- 圆心: 实测比例最稳 (1920x1080 -> 134.5,120.5 r=95) ---
+    # 暗色斑块受地形影响会整体偏移, 不再使用
+    def _disc(self, roi):
+        H, W = roi.shape[:2]
+        self.center = (0.2800 * W, 0.2480 * H)
+        self.radius = 0.1956 * H
+
+    # --- 箭头: 只用色号, 不靠亮度 ---
+    # 实测调色板(RGB): 鼻端 255,239,184 / 主体 255,231,149 / 尾部圆点 255,222,114
+    def _arrow(self, roi, cx, cy, r):
+        x0 = int(max(0, cx - r))
+        x1 = int(min(roi.shape[1], cx + r))
+        y0 = int(max(0, cy - r))
+        y1 = int(min(roi.shape[0], cy + r))
+        win = roi[y0:y1, x0:x1]
+        if win.size == 0:
+            return None
+        b = win[:, :, 0].astype(np.int16)
+        g = win[:, :, 1].astype(np.int16)
+        rr = win[:, :, 2].astype(np.int16)
+        # 只要暖黄/米黄(箭头专用), 白/蓝/灰/地形都进不来
+        warm = ((rr >= 200) & (g >= 140) & (rr > g) & (g > b)).astype(np.uint8)
+        if int(warm.sum()) < 25:
+            return None
+        # 箭头由几段不同色号拼成, 先膨胀 1px 再找连通块
+        warm_d = cv2.dilate(warm, np.ones((3, 3), np.uint8))
+        n, lab, st, ce = cv2.connectedComponentsWithStats(warm_d, 8)
+        best = None
+        for i in range(1, n):
+            a = int(st[i, cv2.CC_STAT_AREA])
+            if a < 25 or a > 1200:
+                continue
+            d = math.hypot(ce[i][0] + x0 - cx, ce[i][1] + y0 - cy)
+            if best is None or d < best[0]:
+                best = (d, i)
+        if best is None:
+            return None
+        m = (lab == best[1]) & (warm > 0)
+        cols = win[m]
+        uniq, cnt = np.unique(cols.reshape(-1, 3), axis=0, return_counts=True)
+        if len(uniq) < 2:
+            return None
+        order = np.argsort(-cnt)
+        body = uniq[order[0]]
+        dot = None
+        for k in order[:10]:
+            if cnt[k] >= 4:
+                if dot is None or (int(uniq[k][1]) + int(uniq[k][0])
+                                   < int(dot[1]) + int(dot[0])):
+                    dot = uniq[k]
+        if dot is None:
+            return None
+
+        def eq(c):
+            if self.tol <= 0:
+                return np.all(win == c.reshape(1, 1, 3), axis=2)
+            return np.all(np.abs(win.astype(np.int16) - c.reshape(1, 1, 3))
+                          <= self.tol, axis=2)
+
+        dm = m & eq(dot)
+        bm = m & (eq(body) | eq(dot))
+        if int(dm.sum()) < 3 or int(bm.sum()) < 8:
+            return None
+        ys, xs = np.nonzero(dm)
+        dx, dy = float(xs.mean()), float(ys.mean())
+        # 主轴(PCA)就是尾->鼻的方向, 比"最远点"稳
+        ys2, xs2 = np.nonzero(bm)
+        px = np.column_stack((xs2.astype(np.float32) - dx,
+                              ys2.astype(np.float32) - dy))
+        cov = np.cov(px.T)
+        w, vec = np.linalg.eigh(cov)
+        vx, vy = float(vec[0, int(np.argmax(w))]), float(vec[1, int(np.argmax(w))])
+        if vx * (px[:, 0].mean()) + vy * (px[:, 1].mean()) < 0:
+            vx, vy = -vx, -vy
+        ln = math.hypot(vx, vy) + 1e-9
+        vx, vy = vx / ln, vy / ln
+        tip = (dx + vx * 10.0, dy + vy * 10.0)
+        return ((x0 + dx, y0 + dy), (x0 + tip[0], y0 + tip[1]),
+                bearing(vx, vy))
+
+    def update(self, roi):
+        """返回 dict: 路线点/箭头/目标/偏差/源"""
+        out = {"ok": False, "src": "无", "route": [], "dot": None, "tip": None,
+               "head": None, "target": None, "err": None, "tangent": None,
+               "n_blue": 0, "n_grey": 0, "center": (0, 0), "radius": 0}
+        self._disc(roi)
+        cx, cy = self.center
+        R = self.radius
+        out["center"] = (cx, cy)
+        out["radius"] = R
+
+        blue = color_mask(roi, RGB_BLUE, self.tol)
+        grey = color_mask(roi, RGB_GREY, self.tol)
+        out["n_blue"] = int(blue.sum() // 255)
+        out["n_grey"] = int(grey.sum() // 255)
+        road = blue
+        out["src"] = "蓝线"
+        if out["n_blue"] < 25:
+            if out["n_grey"] < 25:
+                self.heading = None
+                return out
+            road = grey
+            out["src"] = "灰路"
+
+        res = self._arrow(roi, cx, cy, max(14.0, 0.34 * R))
+        if res is None:
+            return out
+        dot, tip, raw_head = res
+        out["dot"] = dot
+
+        # 防飘: 单帧跳变超过 55° 需要连续两帧一致才认
+        if self.heading is not None:
+            d = abs(wrap180(raw_head - self.heading))
+            if d > 55.0:
+                if self._pending is not None and abs(
+                        wrap180(raw_head - self._pending)) < 25.0:
+                    self._pending_n += 1
+                else:
+                    self._pending_n = 1
+                self._pending = raw_head
+                if self._pending_n < 2:
+                    return self._finish(out, self.heading, dot, tip, road)
+            else:
+                self._pending = None
+                self._pending_n = 0
+                self.heading = raw_head
+        else:
+            self.heading = raw_head
+        self.heading = raw_head
+        out["tip"] = tip
+        return self._finish(out, self.heading, dot, tip, road)
+
+    def _finish(self, out, head, dot, tip, road):
+        out["head"] = head
+        out["tip"] = tip
+        ys, xs = np.nonzero(road)
+        if len(xs) < 6:
+            return out
+        pts = np.column_stack((xs, ys)).astype(np.float32)
+        d = np.hypot(pts[:, 0] - dot[0], pts[:, 1] - dot[1])
+        near = pts[(d > 0.10 * self.radius) & (d < 0.95 * self.radius)]
+        if len(near) < 6:
+            return out
+        out["route"] = near
+        # 切线: 主方向
+        c = near - near.mean(axis=0)
+        cov = np.cov(c.T)
+        w, vec = np.linalg.eigh(cov)
+        t = vec[:, int(np.argmax(w))]
+        ang = bearing(float(t[0]), float(t[1]))
+        if abs(wrap180(ang - head)) > 90:
+            ang = wrap180(ang + 180)
+        out["tangent"] = ang
+        # 前视目标: 前方锥角内最近的一段路线
+        angs = np.array([wrap180(bearing(px - dot[0], py - dot[1]) - head)
+                         for px, py in near])
+        ok = np.abs(angs) < 65
+        if not ok.any():
+            ok = np.abs(angs) < 110
+        if ok.any():
+            idx = np.where(ok)[0]
+            j = idx[int(np.argmin(d[idx]))]
+            out["target"] = (float(near[j][0]), float(near[j][1]))
+            out["err"] = float(angs[j])
+        out["ok"] = (out["err"] is not None)
+        return out
+
+
+# ---------------- 控制线程 ----------------
+class LCC(threading.Thread):
+    def __init__(self, opts):
+        super().__init__(daemon=True)
+        self.opts = opts              # dict 引用, 界面直接改
+        self.stop_evt = threading.Event()
+        self.perc = MiniMap()
+        self.g = Grab()
+        self.err = ""
+        self.tele = {"ok": False, "src": "无", "err": None, "head": None,
+                     "route": np.zeros((0, 2), np.float32), "dot": None,
+                     "tip": None, "target": None, "center": (0, 0),
+                     "radius": 0, "fps": 0.0, "bb": (0, 0, 0, 0),
+                     "n_blue": 0, "n_grey": 0}
+        self._ema = None
+        self._pwm_t = 0.0
+        self._fg = True
+
+    def run(self):
+        n, t_fps = 0, time.time()
+        try:
+            while not self.stop_evt.is_set():
+                tick = time.time()
+                hwnd = find_game_window()
+                if not hwnd:
+                    self.err = "没找到游戏窗口"
+                    break
+                if user32.GetForegroundWindow() != hwnd:
+                    self._fg = False
+                    release_steer()
+                    time.sleep(0.1)
+                    continue
+                self._fg = True
+                self.perc.tol = 1 if self.opts["tol"] else 0
+                roi, bb = self.g.roi(hwnd, 0.25, 0.45)
+                info = self.perc.update(roi)
+                self.tele.update(info)
+                self.tele["bb"] = bb
+
+                if info["ok"]:
+                    err = info["err"]
+                    if self.opts["parallel"]:
+                        err = wrap180(info["tangent"] - info["head"])
+                    self._ema = err if self._ema is None else (
+                        self._ema + 0.55 * wrap180(err - self._ema))
+                    e = self._ema
+                    dead = 8.0 if self.opts["parallel"] else 2.0
+                    duty = 0.0
+                    if abs(e) > dead:
+                        duty = min(0.85, (abs(e) - dead) / 26.0 + 0.12)
+                    self._pwm(e, duty)
+                    self.tele["err"] = e
+                else:
+                    self._ema = None
+                    release_steer()
+                    self.tele["err"] = None
+
+                n += 1
+                if time.time() - t_fps >= 1.0:
+                    self.tele["fps"] = n / (time.time() - t_fps)
+                    n, t_fps = 0, time.time()
+                d = 1.0 / 30.0 - (time.time() - tick)
+                if d > 0:
+                    time.sleep(d)
+        except Exception as e:
+            self.err = f"{type(e).__name__}: {e}"
+        finally:
+            release_steer()
+            self.g.close()
+
+    def _pwm(self, err, duty):
+        """数字键做出比例转向: 120ms 一个周期"""
+        now = time.time()
+        if duty <= 0.0:
+            release_steer()
+            self._pwm_t = now
+            return
+        ph = (now - self._pwm_t) % 0.12
+        active = ph < 0.12 * duty
+        if err > 0:
+            if active:
+                key_down("d")
+                key_up("a")
+            else:
+                release_steer()
+        else:
+            if active:
+                key_down("a")
+                key_up("d")
+            else:
+                release_steer()
+
+    def stop(self):
+        self.stop_evt.set()
+
+
+# ---------------- 录制 (放到底部, 只存数据不训练) ----------------
+class Recorder(threading.Thread):
+    def __init__(self, sdir):
+        super().__init__(daemon=True)
+        self.sdir = sdir
+        self.stop_evt = threading.Event()
+        self.frames = 0
+        self.skipped = 0
+        self.err = ""
+
+    def run(self):
+        vw = cv2.VideoWriter(os.path.join(self.sdir, "video.mp4"),
+                             cv2.VideoWriter_fourcc(*"mp4v"), 15, (640, 360))
+        g = Grab()
+        try:
+            with open(os.path.join(self.sdir, "labels.csv"), "w",
+                      encoding="utf-8") as f:
+                f.write("idx,ms,w,a,s,d,space\n")
+                t0 = time.time()
+                while not self.stop_evt.is_set():
+                    tick = time.time()
+                    hwnd = find_game_window()
+                    if not hwnd:
+                        self.err = "游戏窗口不见了"
+                        break
+                    if user32.GetForegroundWindow() != hwnd:
+                        self.skipped += 1
+                        time.sleep(0.05)
+                        continue
+                    bb = client_bbox(hwnd)
+                    raw = np.array(g.sct.grab({"left": bb[0], "top": bb[1],
+                                               "width": bb[2], "height": bb[3]}))
+                    vw.write(cv2.resize(raw[:, :, :3], (640, 360),
+                                        interpolation=cv2.INTER_AREA))
+                    k = [1 if (user32.GetAsyncKeyState(VK[x]) & 0x8000) else 0
+                         for x in KEY_ORDER]
+                    f.write("%d,%d,%d,%d,%d,%d,%d\n"
+                            % (self.frames, int((tick - t0) * 1000), *k))
+                    self.frames += 1
+                    d = 1.0 / 15.0 - (time.time() - tick)
+                    if d > 0:
+                        time.sleep(d)
+        except Exception as e:
+            self.err = f"{type(e).__name__}: {e}"
+        finally:
+            vw.release()
+            g.close()
+
+    def stop(self):
+        self.stop_evt.set()
+
+
+# ---------------- 叠加层 ----------------
+class Overlay:
+    def __init__(self, root):
+        self.top = tk.Toplevel(root)
+        self.top.overrideredirect(True)
+        self.top.attributes("-topmost", True)
+        self.top.attributes("-transparentcolor", "#010203")
+        self.top.configure(bg="#010203")
+        self.cv = tk.Canvas(self.top, bg="#010203", highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        self.top.withdraw()
+        self._hwnd = None
+        self._geo = None
+
+    def realize(self, x, y, w, h):
+        if self._geo == (x, y, w, h) and self.top.state() != "withdrawn":
+            return
+        self._geo = (x, y, w, h)
+        self.top.geometry(f"{w}x{h}+{x}+{y}")
+        self.top.deiconify()
+        try:
+            hwnd = user32.GetAncestor(self.top.winfo_id(), 2)
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                  ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                                  | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            self._hwnd = hwnd
+        except Exception:
+            pass
+
+    def hide(self):
+        self.top.withdraw()
+        self._geo = None
+
+    def draw(self, t):
+        cv = self.cv
+        cv.delete("all")
+        if not t.get("bb"):
+            return
+        ox, oy, rw, rh = t["bb"]
+        pts = t["route"]
+        if len(pts):
+            step = max(1, len(pts) // 200)
+            for px, py in pts[::step]:
+                cv.create_rectangle(px, py, px + 2, py + 2, fill="#FF4D4D",
+                                    outline="")
+        if t["dot"]:
+            dx, dy = t["dot"]
+            cv.create_oval(dx - 4, dy - 4, dx + 4, dy + 4, outline="#FFFFFF",
+                           width=2)
+        if t["dot"] and t["tip"]:
+            dx, dy = t["dot"]
+            tx, ty = t["tip"]
+            cv.create_line(dx, dy, tx, ty, fill="#3DFF6E", width=3,
+                           arrow="last")
+        if t["target"]:
+            gx, gy = t["target"]
+            cv.create_oval(gx - 6, gy - 6, gx + 6, gy + 6, outline="#FFD400",
+                           width=2)
+        e = t.get("err")
+        txt = (f"{t['src']} 蓝{t['n_blue']} 灰{t['n_grey']}  "
+               f"{'偏差 %+.1f°' % e if e is not None else '无偏差'}"
+               f"  {t['fps']:.0f}fps")
+        cv.create_text(8, rh - 8, text=txt, anchor="sw",
+                       fill="#7CF7FF", font=("Microsoft YaHei UI", 10, "bold"))
+
+
+# ---------------- Material You 界面 ----------------
+BG = "#F3EDF7"
+CARD = "#ECE6F0"
+PRIMARY = "#6750A4"
+PRIMARY_DARK = "#56428F"
+ON_PRIMARY = "#FFFFFF"
+TONAL = "#E8DEF8"
+ON_TONAL = "#1D192B"
+ON_SURFACE = "#1D1B20"
+ON_VAR = "#49454F"
+OUTLINE = "#79747E"
+ERR = "#B3261E"
+GOOD = "#2E7D32"
+OFF_BG = "#E7E0EC"
+OFF_FG = "#A9A3B0"
+FONT = "Microsoft YaHei UI"
+
+
+def rr(cv, x0, y0, x1, y1, r, fill, outline="", width=1, tag=""):
+    pts = []
+    for cx, cy, a0, a1 in ((x1 - r, y0 + r, -90, 0), (x1 - r, y1 - r, 0, 90),
+                           (x0 + r, y1 - r, 90, 180), (x0 + r, y0 + r, 180, 270)):
+        for i in range(7):
+            a = math.radians(a0 + (a1 - a0) * i / 6.0)
+            pts += [cx + r * math.cos(a), cy + r * math.sin(a)]
+    return cv.create_polygon(pts, fill=fill, outline=outline, width=width,
+                             smooth=False, tags=tag)
+
+
+class Pill:
+    def __init__(self, cv, box, text, kind, cmd):
+        self.cv, self.box, self.kind, self.cmd = cv, box, kind, cmd
+        self.text = text
+        self.enabled = True
+        self.hover = False
+        self.tag = f"p{id(self)}"
+        cv.tag_bind(self.tag, "<Enter>", lambda e: self._hov(True))
+        cv.tag_bind(self.tag, "<Leave>", lambda e: self._hov(False))
+        cv.tag_bind(self.tag, "<Button-1>", lambda e: self.cmd()
+                    if self.enabled else None)
+        self.draw()
+
+    def _hov(self, v):
+        self.hover = v
+        self.draw()
+
+    def set(self, text=None, enabled=None, kind=None):
+        if text is not None:
+            self.text = text
+        if enabled is not None:
+            self.enabled = enabled
+        if kind is not None:
+            self.kind = kind
+        self.draw()
+
+    def draw(self):
+        cv = self.cv
+        cv.delete(self.tag)
+        x0, y0, x1, y1 = self.box
+        if not self.enabled:
+            bg, fg = OFF_BG, OFF_FG
+        elif self.kind == "filled":
+            bg, fg = (PRIMARY_DARK if self.hover else PRIMARY), ON_PRIMARY
+        else:
+            bg, fg = ("#DCD1EE" if self.hover else TONAL), ON_TONAL
+        rr(cv, x0, y0, x1, y1, (y1 - y0) // 2, bg, tag=self.tag)
+        cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=self.text, fill=fg,
+                       font=(FONT, 12, "bold"), tags=self.tag)
+
+
+class Toggle:
+    """一行开关: 左标题 右滑块"""
+
+    def __init__(self, cv, y, label, value, cb):
+        self.cv, self.label, self.value, self.cb = cv, label, value, cb
+        self.tag = f"t{id(self)}"
+        self.x0, self.y0, self.x1, self.y1 = 20, y, 400, y + 38
+        cv.tag_bind(self.tag, "<Button-1>", lambda e: self.flip())
+        self.draw()
+
+    def flip(self):
+        self.value = not self.value
+        self.draw()
+        self.cb(self.value)
+
+    def draw(self):
+        cv = self.cv
+        cv.delete(self.tag)
+        rr(cv, self.x0, self.y0, self.x1, self.y1, 19, "#F7F2FA", tag=self.tag)
+        cv.create_text(38, (self.y0 + self.y1) / 2, text=self.label, anchor="w",
+                       fill=ON_SURFACE, font=(FONT, 10), tags=self.tag)
+        tx0, tx1 = 340, 384
+        ty0, ty1 = self.y0 + 10, self.y1 - 10
+        bg = PRIMARY if self.value else "#CAC4D0"
+        rr(cv, tx0, ty0, tx1, ty1, 9, bg, tag=self.tag)
+        kx = tx1 - 9 if self.value else tx0 + 9
+        cv.create_oval(kx - 7, (ty0 + ty1) / 2 - 7, kx + 7,
+                       (ty0 + ty1) / 2 + 7, fill="#FFFFFF", outline="",
+                       tags=self.tag)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("LCC 小地图循迹")
+        root.configure(bg=BG)
+        root.geometry("420x520+100+100")
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.cv = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0,
+                            width=420, height=520)
+        self.cv.pack(fill="both", expand=True)
+
+        self.opts = {"parallel": False, "tol": False, "overlay": True}
+        self.lcc = None
+        self.rec = None
+        self.ov = None
+        self._tick_n = 0
+        self._build()
+        root.after(150, self.tick)
+
+    def _build(self):
+        cv = self.cv
+        cv.create_text(24, 26, text="LCC 小地图循迹", anchor="w",
+                       fill=ON_SURFACE, font=(FONT, 17, "bold"))
+        cv.create_text(24, 52, text="只识别左上角小地图 · 只控 A / D",
+                       anchor="w", fill=ON_VAR, font=(FONT, 9))
+
+        rr(cv, 20, 72, 400, 196, 26, CARD)
+        self.dot = cv.create_oval(38, 96, 50, 108, fill=OUTLINE, outline="")
+        self.t_state = cv.create_text(62, 102, text="就绪", anchor="w",
+                                      fill=ON_SURFACE, font=(FONT, 13, "bold"))
+        self.t_sub = cv.create_text(38, 128, text="", anchor="nw", fill=ON_VAR,
+                                    font=(FONT, 9), width=344)
+
+        self.b_run = Pill(cv, (20, 212, 400, 264), "开始循迹", "filled",
+                          self.toggle_run)
+        self.tg_par = Toggle(cv, 276, "平行行驶（只对齐方向, 不拉回车道）",
+                             False, lambda v: self.opts.update(parallel=v))
+        self.tg_tol = Toggle(cv, 320, "色号偏移 ±1（放宽一个色号）", False,
+                             lambda v: self.opts.update(tol=v))
+        self.tg_ov = Toggle(cv, 364, "叠加层（把识别结果画在游戏上）", True,
+                            self._toggle_overlay)
+
+        cv.create_text(24, 428, text="数据录制", anchor="w", fill=ON_SURFACE,
+                       font=(FONT, 10, "bold"))
+        self.b_rec = Pill(cv, (20, 446, 400, 486), "开始录制", "tonal",
+                          self.toggle_rec)
+        cv.create_text(210, 506, text="油门刹车永远归你", fill=OUTLINE,
+                       font=(FONT, 8))
+
+    # ---------- 状态 ----------
+    def _state(self, title, sub, color):
+        self.cv.itemconfigure(self.t_state, text=title)
+        self.cv.itemconfigure(self.dot, fill=color)
+        self.cv.itemconfigure(self.t_sub, text=sub)
+
+    def _toggle_overlay(self, v):
+        self.opts["overlay"] = v
+        if not v and self.ov:
+            self.ov.hide()
+
+    # ---------- 循迹 ----------
+    def toggle_run(self):
+        if self.lcc is not None:
+            self._stop_run()
+            return
+        hwnd = find_game_window()
+        if not hwnd:
+            self._state("没找到游戏窗口", "把异环切到前台再点一次", ERR)
+            return
+        self.lcc = LCC(self.opts)
+        self.lcc.start()
+        self.b_run.set("结束循迹", kind="tonal")
+        self._state("● 循迹中", "只按 A/D, 切出游戏立刻松手", PRIMARY)
+
+    def _stop_run(self):
+        if self.lcc is not None:
+            self.lcc.stop()
+            self.lcc.join(timeout=3.0)
+        release_steer()
+        self.lcc = None
+        self.b_run.set("开始循迹", kind="filled")
+        if self.ov:
+            self.ov.hide()
+        self._state("已停止", "A/D 已松开", GOOD)
+
+    # ---------- 录制 ----------
+    def toggle_rec(self):
+        if self.rec is not None:
+            self.rec.stop()
+            self.rec.join(timeout=3.0)
+            n = self.rec.frames
+            self.rec = None
+            self.b_rec.set("开始录制", kind="tonal")
+            self._state("已保存", f"{n} 帧", GOOD)
+            return
+        hwnd = find_game_window()
+        if not hwnd:
+            self._state("没找到游戏窗口", "先开游戏", ERR)
+            return
+        d = os.path.join(DATA_ROOT, time.strftime("rec_%Y%m%d_%H%M%S"))
+        os.makedirs(d, exist_ok=True)
+        self.rec = Recorder(d)
+        self.rec.start()
+        self.b_rec.set("结束录制", kind="filled")
+        self._state("● 录制中", "切出游戏的那段不会写进数据", ERR)
+
+    # ---------- 主循环 ----------
+    def tick(self):
+        self._tick_n += 1
+        if self.lcc is not None:
+            t = self.lcc.tele
+            if self.lcc.err:
+                msg = self.lcc.err
+                self._stop_run()
+                self._state("循迹中断", msg, ERR)
+            else:
+                e = t.get("err")
+                head = t.get("head")
+                self._state(
+                    "● 循迹中",
+                    f"路线 {t['src']} · 蓝 {t['n_blue']} · 灰 {t['n_grey']} · "
+                    f"{t['fps']:.0f}fps\n"
+                    f"箭头 {('%.1f°' % head) if head is not None else '--'} · "
+                    f"偏差 {('%.1f°' % e) if e is not None else '--'}"
+                    f"{'  (不在游戏窗口)' if not self.lcc._fg else ''}",
+                    PRIMARY)
+                if self.opts["overlay"]:
+                    if self.ov is None:
+                        self.ov = Overlay(self.root)
+                    bb = t.get("bb")
+                    if bb and bb[2] > 0:
+                        self.ov.realize(bb[0], bb[1], bb[2], bb[3])
+                        self.ov.draw(t)
+        self.root.after(60, self.tick)
+
+    def close(self):
+        try:
+            if self.lcc is not None:
+                self._stop_run()
+            if self.rec is not None:
+                self.rec.stop()
+        finally:
+            release_all()
+            self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    try:
+        hwnd = user32.GetParent(root.winfo_id())
+        v = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33,
+                                                   ctypes.byref(v), 4)
+        zero = ctypes.c_int(0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20,
+                                                   ctypes.byref(zero), 4)
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
