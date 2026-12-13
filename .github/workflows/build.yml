@@ -1,0 +1,31 @@
+name: Build Application
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build with PyAppify
+        id: build-app
+        uses: ok-oldking/pyappify-action@master
+        with:
+          version: 'v1.2.9'
+          package_zip: true
+          package_zip_format: zip
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          body_path: pyappify_release_notes.md
+          files: pyappify_dist/*
