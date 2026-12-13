@@ -13,7 +13,7 @@
 
 本项目的安装包与启动器全部由 PyAppify 构建，发布在本仓库的 Releases 里。
 
-1. 打开 [Releases](../../releases)，下载最新版本的 `HT_Drive-win32-release-setup-*.exe` 安装，或下载 `*-portable-*.zip` 解压即用。
+1. 打开 [Releases](../../releases)，下载最新版本的 `HT-Drive-win32-release-setup-*.exe` 安装，或下载 `*-win32-release-*.zip` 解压即用。
 2. 首次启动会把仓库代码拉下来并安装依赖（走阿里云 pip 镜像），需要联网。
 3. **更新**：启动器启动时会检查本仓库的新版本标签，有更新会在窗口里提示，一键升级即可，无需重新下载安装包。
 
