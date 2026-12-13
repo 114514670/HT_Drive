@@ -1,0 +1,14 @@
+p/
+pyappify_dist/
+pyappify_release_notes.md
+
+__pycache__/
+*.pyc
+.venv-train/
+.venv/
+build/
+dist/
+*.spec
+*.exe
+调试/
+驾驶数据/
