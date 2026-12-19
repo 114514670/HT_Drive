@@ -27,6 +27,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 
 import cv2
 import mss
@@ -41,6 +42,74 @@ else:
 DATA_ROOT = os.path.join(
     os.environ.get("APPDATA") or os.path.expanduser("~"),
     "HT_Drive", "驾驶数据")
+DIAG_PATH = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"),
+    "HT_Drive", "diag.log")
+
+
+class _Diag:
+    """轻量诊断日志: 主线程心跳 + 卡住时自动转储各线程栈"""
+
+    def __init__(self):
+        self.f = None
+        self.t0 = time.time()
+
+    def _open(self):
+        if self.f is not None:
+            return
+        try:
+            os.makedirs(os.path.dirname(DIAG_PATH), exist_ok=True)
+            if os.path.exists(DIAG_PATH) and os.path.getsize(DIAG_PATH) > 1000000:
+                os.remove(DIAG_PATH)
+            self.f = open(DIAG_PATH, "a", encoding="utf-8", buffering=1)
+        except Exception:
+            self.f = None
+
+    def log(self, *a):
+        self._open()
+        if self.f is None:
+            return
+        try:
+            self.f.write("%s [%6.2f] %s\n" % (
+                time.strftime("%H:%M:%S"), time.time() - self.t0,
+                " ".join(str(x) for x in a)))
+        except Exception:
+            pass
+
+
+DIAG = _Diag()
+_HB = [time.time()]          # 主线程最近一次活着的时间戳
+
+
+def start_watchdog():
+    """主线程超过 1.5s 没动静就把所有线程的栈写进 diag.log"""
+    main_tid = threading.get_ident()
+    last = [0.0]
+
+    def loop():
+        while True:
+            time.sleep(0.5)
+            age = time.time() - _HB[0]
+            if age > 1.5 and time.time() - last[0] > 3.0:
+                last[0] = time.time()
+                DIAG.log("!!! 主线程 %.1fs 无响应, 线程栈:" % age)
+                try:
+                    names = {t.ident: t.name for t in threading.enumerate()}
+                    frames = sys._current_frames()
+                    fr = frames.get(main_tid)
+                    if fr is not None:
+                        for ln in traceback.format_stack(fr, limit=10):
+                            DIAG.log("  MAIN " + ln.strip().replace("\n", " | "))
+                    for tid, f2 in frames.items():
+                        if tid == main_tid:
+                            continue
+                        DIAG.log("  -- %s(%s)" % (names.get(tid, "?"), tid))
+                        for ln in traceback.format_stack(f2, limit=6):
+                            DIAG.log("     " + ln.strip().replace("\n", " | "))
+                except Exception as e:
+                    DIAG.log("  dump err", e)
+
+    threading.Thread(target=loop, daemon=True, name="watchdog").start()
 
 # ---------------- 色号 ----------------
 RGB_BLUE = (15, 212, 255)
@@ -447,6 +516,7 @@ class LCC(threading.Thread):
     def run(self):
         n, t_fps = 0, time.time()
         hwnd, next_find = None, 0.0
+        DIAG.log("LCC 线程启动")
         try:
             while not self.stop_evt.is_set():
                 tick = time.time()
@@ -496,7 +566,9 @@ class LCC(threading.Thread):
                     time.sleep(d)
         except Exception as e:
             self.err = f"{type(e).__name__}: {e}"
+            DIAG.log("LCC 异常:", traceback.format_exc())
         finally:
+            DIAG.log("LCC 线程退出 err=%r fps=%.1f" % (self.err, self.tele.get("fps", 0)))
             release_steer()
             self.g.close()
 
@@ -593,12 +665,18 @@ class Overlay:
         self._t.start()
 
     def show(self, x, y, w, h, snap):
-        with self._lk:
-            self._job = (int(x), int(y), int(w), int(h), snap)
+        if self._lk.acquire(timeout=0.05):
+            try:
+                self._job = (int(x), int(y), int(w), int(h), snap)
+            finally:
+                self._lk.release()
 
     def hide(self):
-        with self._lk:
-            self._job = None
+        if self._lk.acquire(timeout=0.05):
+            try:
+                self._job = None
+            finally:
+                self._lk.release()
 
     def close(self):
         self._alive = False
@@ -608,6 +686,7 @@ class Overlay:
               | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
         hwnd = user32.CreateWindowExW(ex, "STATIC", "", WS_POPUP,
                                       0, 0, 1, 1, None, None, None, None)
+        DIAG.log("overlay window hwnd=%s" % hwnd)
         scr = user32.GetDC(None)
         mdc = gdi32.CreateCompatibleDC(scr)
         bmp = old = None
@@ -646,6 +725,7 @@ class Overlay:
                     old = gdi32.SelectObject(mdc, bmp)
                     buf = np.zeros((h, w, 4), np.uint8)
                     size = (w, h)
+                t_frame = time.time()
                 buf[:] = 0
                 self._paint(buf, snap)
                 ctypes.memmove(bits, buf.ctypes.data, buf.nbytes)
@@ -653,16 +733,20 @@ class Overlay:
                 srcp = wt.POINT(0, 0)
                 sz = wt.SIZE(w, h)
                 blend = _BLEND(0, 0, 255, 1)   # AC_SRC_OVER + AC_SRC_ALPHA
-                user32.UpdateLayeredWindow(hwnd, scr, ctypes.byref(dst),
-                                           ctypes.byref(sz), mdc,
-                                           ctypes.byref(srcp), 0,
-                                           ctypes.byref(blend), 2)
+                ok = user32.UpdateLayeredWindow(hwnd, scr, ctypes.byref(dst),
+                                                ctypes.byref(sz), mdc,
+                                                ctypes.byref(srcp), 0,
+                                                ctypes.byref(blend), 2)
                 if not shown:
                     user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
                     shown = True
+                    DIAG.log("overlay shown at %s,%s %sx%s ok=%s" % (x, y, w, h, ok))
+                dt = time.time() - t_frame
+                if dt > 0.2:
+                    DIAG.log("overlay slow frame %.0fms %sx%s" % (dt * 1000, w, h))
                 time.sleep(0.033)
         except Exception:
-            pass
+            DIAG.log("overlay thread died:", traceback.format_exc())
         finally:
             if bmp is not None:
                 gdi32.SelectObject(mdc, old)
@@ -819,6 +903,7 @@ class App:
         self.lcc = None
         self.rec = None
         self.ov = Overlay()
+        self._start_req = None    # [kind, done, hwnd] 找窗口放到后台线程, 不卡界面
         self._tick_n = 0
         self._build()
         root.after(150, self.tick)
@@ -866,19 +951,31 @@ class App:
 
     # ---------- 循迹 ----------
     def toggle_run(self):
+        DIAG.log("toggle_run 点击, lcc=%s" % (self.lcc is not None))
         if self.lcc is not None:
             self._stop_run()
             return
-        hwnd = find_game_window()
-        if not hwnd:
-            self._state("没找到游戏窗口", "把异环切到前台再点一次", ERR)
+        if self._start_req is not None:
+            self._start_req[2] = 0          # 再点一次 = 取消等待
             return
-        self.lcc = LCC(self.opts)
-        self.lcc.start()
-        self.b_run.set("结束循迹", kind="tonal")
-        self._state("● 循迹中", "只按 A/D, 切出游戏立刻松手", PRIMARY)
+        self._start_req = ["run", False, 0]
+        self.b_run.set("正在查找窗口…", enabled=False, kind="tonal")
+        req = self._start_req
+
+        def work():
+            t = time.time()
+            h = find_game_window()
+            DIAG.log("find_game_window=%s 耗时 %.0fms" % (
+                h, (time.time() - t) * 1000))
+            req[2] = h or 0
+            req[1] = True
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _stop_run(self):
+        if self._start_req is not None:
+            self._start_req[2] = 0
+            self._start_req = None
         if self.lcc is not None:
             self.lcc.stop()          # 不 join: 线程 33ms 内自行退出, 不阻塞界面
             self.lcc = None
@@ -896,20 +993,51 @@ class App:
             self.b_rec.set("开始录制", kind="tonal")
             self._state("已保存", f"{r.frames} 帧", GOOD)
             return
-        hwnd = find_game_window()
-        if not hwnd:
-            self._state("没找到游戏窗口", "先开游戏", ERR)
+        if self._start_req is not None:
+            self._start_req[2] = 0
             return
-        d = os.path.join(DATA_ROOT, time.strftime("rec_%Y%m%d_%H%M%S"))
-        os.makedirs(d, exist_ok=True)
-        self.rec = Recorder(d)
-        self.rec.start()
-        self.b_rec.set("结束录制", kind="filled")
-        self._state("● 录制中", "切出游戏的那段不会写进数据", ERR)
+        self._start_req = ["rec", False, 0]
+        self.b_rec.set("正在查找窗口…", enabled=False, kind="tonal")
+        req = self._start_req
+
+        def work():
+            h = find_game_window()
+            req[2] = h or 0
+            req[1] = True
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ---------- 主循环 ----------
     def tick(self):
+        _HB[0] = time.time()
         self._tick_n += 1
+        t_tick = time.time()
+        req = self._start_req
+        if req is not None and req[1]:
+            self._start_req = None
+            kind, _, hwnd = req
+            if kind == "run":
+                self.b_run.set(enabled=True)
+                if hwnd:
+                    self.lcc = LCC(self.opts)
+                    self.lcc.start()
+                    self.b_run.set("结束循迹", kind="tonal")
+                    self._state("● 循迹中", "只按 A/D, 切出游戏立刻松手", PRIMARY)
+                else:
+                    self.b_run.set("开始循迹", kind="filled")
+                    self._state("没找到游戏窗口", "把异环切到前台再点一次", ERR)
+            else:
+                self.b_rec.set(enabled=True)
+                if hwnd:
+                    d = os.path.join(DATA_ROOT, time.strftime("rec_%Y%m%d_%H%M%S"))
+                    os.makedirs(d, exist_ok=True)
+                    self.rec = Recorder(d)
+                    self.rec.start()
+                    self.b_rec.set("结束录制", kind="filled")
+                    self._state("● 录制中", "切出游戏的那段不会写进数据", ERR)
+                else:
+                    self.b_rec.set("开始录制", kind="tonal")
+                    self._state("没找到游戏窗口", "先开游戏", ERR)
         if self.lcc is not None:
             t = self.lcc.tele
             if self.lcc.err:
@@ -936,6 +1064,10 @@ class App:
                         self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
                 else:
                     self.ov.hide()
+        dt = time.time() - t_tick
+        if dt > 0.2:
+            DIAG.log("tick 慢 %.0fms" % (dt * 1000))
+        _HB[0] = time.time()
         self.root.after(60, self.tick)
 
     def close(self):
@@ -951,7 +1083,22 @@ class App:
 
 
 def main():
+    # pythonw 下 stdout/stderr 可能是管道, 写满会把主线程卡死: 统一改写到日志文件
+    try:
+        os.makedirs(os.path.dirname(DIAG_PATH), exist_ok=True)
+        logf = open(os.path.join(os.path.dirname(DIAG_PATH), "app.log"),
+                    "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = logf
+    except Exception:
+        pass
+    start_watchdog()
+    DIAG.log("app 启动 pid=%s python=%s" % (os.getpid(), sys.version.split()[0]))
     root = tk.Tk()
+
+    def _tk_exc(exc, val, tb):
+        DIAG.log("Tk 回调异常:\n" + "".join(traceback.format_exception(exc, val, tb)))
+
+    root.report_callback_exception = _tk_exc
     try:
         hwnd = user32.GetParent(root.winfo_id())
         v = ctypes.c_int(2)
@@ -963,7 +1110,9 @@ def main():
     except Exception:
         pass
     App(root)
+    DIAG.log("界面就绪, 进入 mainloop")
     root.mainloop()
+    DIAG.log("mainloop 退出")
 
 
 if __name__ == "__main__":
