@@ -51,6 +51,8 @@ VK = {"a": 0x41, "d": 0x44, "w": 0x57, "s": 0x53, "space": 0x20}
 KEY_ORDER = ("w", "a", "s", "d", "space")
 
 user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+user32.IsWindow.argtypes = [wt.HWND]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
@@ -68,6 +70,54 @@ SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 GWL_EXSTYLE = -20
 WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = 0x08000000, 0x00000080
+WS_EX_TOPMOST = 0x00000008
+WS_POPUP = 0x80000000
+
+
+class _BMIH(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG),
+                ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+class _BLEND(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte),
+                ("AlphaFormat", ctypes.c_ubyte)]
+
+
+user32.CreateWindowExW.restype = wt.HWND
+user32.CreateWindowExW.argtypes = [
+    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.GetDC.argtypes = [wt.HWND]
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.UpdateLayeredWindow.restype = wt.BOOL
+user32.UpdateLayeredWindow.argtypes = [
+    wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
+    wt.HDC, ctypes.POINTER(wt.POINT), wt.DWORD, ctypes.POINTER(_BLEND),
+    wt.DWORD]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateDIBSection.restype = wt.HBITMAP
+gdi32.CreateDIBSection.argtypes = [
+    wt.HDC, ctypes.POINTER(_BMIH), ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p),
+    wt.HANDLE, wt.DWORD]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+user32.PeekMessageW.restype = wt.BOOL
+user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, ctypes.c_uint,
+                                ctypes.c_uint, ctypes.c_uint]
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
 
 
 def wrap180(a):
@@ -344,12 +394,13 @@ class MiniMap:
         ys, xs = np.nonzero(road)
         if len(xs) < 6:
             return out
-        pts = np.column_stack((xs, ys)).astype(np.float32)
-        d = np.hypot(pts[:, 0] - dot[0], pts[:, 1] - dot[1])
-        near = pts[(d > 0.10 * self.radius) & (d < 0.95 * self.radius)]
+        dx = xs.astype(np.float32) - dot[0]
+        dy = ys.astype(np.float32) - dot[1]
+        d = np.hypot(dx, dy)
+        m = (d > 0.10 * self.radius) & (d < 0.95 * self.radius)
+        near = np.column_stack((xs[m], ys[m])).astype(np.float32)
         if len(near) < 6:
             return out
-        out["route"] = near
         # 切线: 主方向
         c = near - near.mean(axis=0)
         cov = np.cov(c.T)
@@ -359,17 +410,18 @@ class MiniMap:
         if abs(wrap180(ang - head)) > 90:
             ang = wrap180(ang + 180)
         out["tangent"] = ang
-        # 前视目标: 前方锥角内最近的一段路线
-        angs = np.array([wrap180(bearing(px - dot[0], py - dot[1]) - head)
-                         for px, py in near])
+        # 前视目标: 前方锥角内最近的一段路线 (整段向量化, 不再逐点 Python 循环)
+        angs = (np.degrees(np.arctan2(dx[m], -dy[m])) - head + 180.0) % 360.0 - 180.0
         ok = np.abs(angs) < 65
         if not ok.any():
             ok = np.abs(angs) < 110
         if ok.any():
             idx = np.where(ok)[0]
-            j = idx[int(np.argmin(d[idx]))]
+            j = idx[int(np.argmin(d[m][idx]))]
             out["target"] = (float(near[j][0]), float(near[j][1]))
             out["err"] = float(angs[j])
+        step = max(1, len(near) // 300)
+        out["route"] = near[::step]
         out["ok"] = (out["err"] is not None)
         return out
 
@@ -394,10 +446,14 @@ class LCC(threading.Thread):
 
     def run(self):
         n, t_fps = 0, time.time()
+        hwnd, next_find = None, 0.0
         try:
             while not self.stop_evt.is_set():
                 tick = time.time()
-                hwnd = find_game_window()
+                # 窗口句柄缓存 1 秒再刷新, 不再每帧枚举所有窗口
+                if tick >= next_find or not hwnd or not user32.IsWindow(hwnd):
+                    hwnd = find_game_window()
+                    next_find = tick + 1.0
                 if not hwnd:
                     self.err = "没找到游戏窗口"
                     break
@@ -489,9 +545,12 @@ class Recorder(threading.Thread):
                       encoding="utf-8") as f:
                 f.write("idx,ms,w,a,s,d,space\n")
                 t0 = time.time()
+                hwnd, next_find = None, 0.0
                 while not self.stop_evt.is_set():
                     tick = time.time()
-                    hwnd = find_game_window()
+                    if tick >= next_find or not hwnd or not user32.IsWindow(hwnd):
+                        hwnd = find_game_window()
+                        next_find = tick + 1.0
                     if not hwnd:
                         self.err = "游戏窗口不见了"
                         break
@@ -524,71 +583,122 @@ class Recorder(threading.Thread):
 
 # ---------------- 叠加层 ----------------
 class Overlay:
-    def __init__(self, root):
-        self.top = tk.Toplevel(root)
-        self.top.overrideredirect(True)
-        self.top.attributes("-topmost", True)
-        self.top.attributes("-transparentcolor", "#010203")
-        self.top.configure(bg="#010203")
-        self.cv = tk.Canvas(self.top, bg="#010203", highlightthickness=0, bd=0)
-        self.cv.pack(fill="both", expand=True)
-        self.top.withdraw()
-        self._hwnd = None
-        self._geo = None
+    """独立线程 + Win32 分层窗口(UpdateLayeredWindow), 不占用 Tk 主线程"""
 
-    def realize(self, x, y, w, h):
-        if self._geo == (x, y, w, h) and self.top.state() != "withdrawn":
-            return
-        self._geo = (x, y, w, h)
-        self.top.geometry(f"{w}x{h}+{x}+{y}")
-        self.top.deiconify()
-        try:
-            hwnd = user32.GetAncestor(self.top.winfo_id(), 2)
-            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
-                                  ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
-                                  | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
-            user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0,
-                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
-            self._hwnd = hwnd
-        except Exception:
-            pass
+    def __init__(self):
+        self._lk = threading.Lock()
+        self._job = None          # (x, y, w, h, snap) 或 None=隐藏
+        self._alive = True
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def show(self, x, y, w, h, snap):
+        with self._lk:
+            self._job = (int(x), int(y), int(w), int(h), snap)
 
     def hide(self):
-        self.top.withdraw()
-        self._geo = None
+        with self._lk:
+            self._job = None
 
-    def draw(self, t):
-        cv = self.cv
-        cv.delete("all")
-        if not t.get("bb"):
-            return
-        ox, oy, rw, rh = t["bb"]
-        pts = t["route"]
-        if len(pts):
+    def close(self):
+        self._alive = False
+
+    def _run(self):
+        ex = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+              | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
+        hwnd = user32.CreateWindowExW(ex, "STATIC", "", WS_POPUP,
+                                      0, 0, 1, 1, None, None, None, None)
+        scr = user32.GetDC(None)
+        mdc = gdi32.CreateCompatibleDC(scr)
+        bmp = old = None
+        bits = ctypes.c_void_p()
+        size = (0, 0)
+        buf = None
+        shown = False
+        try:
+            msg = wt.MSG()
+            while self._alive:
+                # 抽干消息队列, 避免被系统判成"未响应"
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+                with self._lk:
+                    job = self._job
+                if job is None or job[2] <= 0 or job[3] <= 0:
+                    if shown:
+                        user32.ShowWindow(hwnd, 0)
+                        shown = False
+                    time.sleep(0.03)
+                    continue
+                x, y, w, h, snap = job
+                if size != (w, h):
+                    if bmp is not None:
+                        gdi32.SelectObject(mdc, old)
+                        gdi32.DeleteObject(bmp)
+                    bi = _BMIH()
+                    bi.biSize = ctypes.sizeof(_BMIH)
+                    bi.biWidth = w
+                    bi.biHeight = -h
+                    bi.biPlanes = 1
+                    bi.biBitCount = 32
+                    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bi), 0,
+                                                 ctypes.byref(bits), None, 0)
+                    old = gdi32.SelectObject(mdc, bmp)
+                    buf = np.zeros((h, w, 4), np.uint8)
+                    size = (w, h)
+                buf[:] = 0
+                self._paint(buf, snap)
+                ctypes.memmove(bits, buf.ctypes.data, buf.nbytes)
+                dst = wt.POINT(x, y)
+                srcp = wt.POINT(0, 0)
+                sz = wt.SIZE(w, h)
+                blend = _BLEND(0, 0, 255, 1)   # AC_SRC_OVER + AC_SRC_ALPHA
+                user32.UpdateLayeredWindow(hwnd, scr, ctypes.byref(dst),
+                                           ctypes.byref(sz), mdc,
+                                           ctypes.byref(srcp), 0,
+                                           ctypes.byref(blend), 2)
+                if not shown:
+                    user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+                    shown = True
+                time.sleep(0.033)
+        except Exception:
+            pass
+        finally:
+            if bmp is not None:
+                gdi32.SelectObject(mdc, old)
+                gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mdc)
+            user32.ReleaseDC(None, scr)
+            user32.DestroyWindow(hwnd)
+
+    def _paint(self, buf, s):
+        pts = s.get("route")
+        if pts is not None and len(pts):
             step = max(1, len(pts) // 200)
             for px, py in pts[::step]:
-                cv.create_rectangle(px, py, px + 2, py + 2, fill="#FF4D4D",
-                                    outline="")
-        if t["dot"]:
-            dx, dy = t["dot"]
-            cv.create_oval(dx - 4, dy - 4, dx + 4, dy + 4, outline="#FFFFFF",
-                           width=2)
-        if t["dot"] and t["tip"]:
-            dx, dy = t["dot"]
-            tx, ty = t["tip"]
-            cv.create_line(dx, dy, tx, ty, fill="#3DFF6E", width=3,
-                           arrow="last")
-        if t["target"]:
-            gx, gy = t["target"]
-            cv.create_oval(gx - 6, gy - 6, gx + 6, gy + 6, outline="#FFD400",
-                           width=2)
-        e = t.get("err")
-        txt = (f"{t['src']} 蓝{t['n_blue']} 灰{t['n_grey']}  "
-               f"{'偏差 %+.1f°' % e if e is not None else '无偏差'}"
-               f"  {t['fps']:.0f}fps")
-        cv.create_text(8, rh - 8, text=txt, anchor="sw",
-                       fill="#7CF7FF", font=("Microsoft YaHei UI", 10, "bold"))
+                cv2.rectangle(buf, (int(px), int(py)),
+                              (int(px) + 2, int(py) + 2), (77, 77, 255, 255), -1)
+        dot = s.get("dot")
+        tip = s.get("tip")
+        if dot:
+            p = (int(dot[0]), int(dot[1]))
+            cv2.circle(buf, p, 4, (255, 255, 255, 255), 1)
+            if tip:
+                cv2.arrowedLine(buf, p, (int(tip[0]), int(tip[1])),
+                                (110, 255, 61, 255), 2, tipLength=0.25)
+        tg = s.get("target")
+        if tg:
+            cv2.circle(buf, (int(tg[0]), int(tg[1])), 6,
+                       (0, 212, 255, 255), 1)
+        e = s.get("err")
+        src = s.get("src")
+        tag = "BLUE" if src == "蓝线" else ("GREY" if src == "灰路" else "--")
+        txt = "%s  B%d G%d  %s  %.0ffps" % (
+            tag, s.get("n_blue", 0), s.get("n_grey", 0),
+            ("%+.1fdeg" % e) if e is not None else "no-err",
+            s.get("fps", 0.0))
+        cv2.putText(buf, txt, (8, buf.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, (255, 247, 124, 255), 1, cv2.LINE_AA)
 
 
 # ---------------- Material You 界面 ----------------
@@ -708,7 +818,7 @@ class App:
         self.opts = {"parallel": False, "tol": False, "overlay": True}
         self.lcc = None
         self.rec = None
-        self.ov = None
+        self.ov = Overlay()
         self._tick_n = 0
         self._build()
         root.after(150, self.tick)
@@ -751,7 +861,7 @@ class App:
 
     def _toggle_overlay(self, v):
         self.opts["overlay"] = v
-        if not v and self.ov:
+        if not v:
             self.ov.hide()
 
     # ---------- 循迹 ----------
@@ -770,24 +880,21 @@ class App:
 
     def _stop_run(self):
         if self.lcc is not None:
-            self.lcc.stop()
-            self.lcc.join(timeout=3.0)
+            self.lcc.stop()          # 不 join: 线程 33ms 内自行退出, 不阻塞界面
+            self.lcc = None
         release_steer()
-        self.lcc = None
         self.b_run.set("开始循迹", kind="filled")
-        if self.ov:
-            self.ov.hide()
+        self.ov.hide()
         self._state("已停止", "A/D 已松开", GOOD)
 
     # ---------- 录制 ----------
     def toggle_rec(self):
         if self.rec is not None:
-            self.rec.stop()
-            self.rec.join(timeout=3.0)
-            n = self.rec.frames
+            r = self.rec
             self.rec = None
+            r.stop()                 # 不 join, 写盘在后台线程收尾
             self.b_rec.set("开始录制", kind="tonal")
-            self._state("已保存", f"{n} 帧", GOOD)
+            self._state("已保存", f"{r.frames} 帧", GOOD)
             return
         hwnd = find_game_window()
         if not hwnd:
@@ -821,12 +928,14 @@ class App:
                     f"{'  (不在游戏窗口)' if not self.lcc._fg else ''}",
                     PRIMARY)
                 if self.opts["overlay"]:
-                    if self.ov is None:
-                        self.ov = Overlay(self.root)
                     bb = t.get("bb")
                     if bb and bb[2] > 0:
-                        self.ov.realize(bb[0], bb[1], bb[2], bb[3])
-                        self.ov.draw(t)
+                        snap = {k: t.get(k) for k in (
+                            "route", "dot", "tip", "target", "err", "src",
+                            "n_blue", "n_grey", "fps")}
+                        self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
+                else:
+                    self.ov.hide()
         self.root.after(60, self.tick)
 
     def close(self):
@@ -836,6 +945,7 @@ class App:
             if self.rec is not None:
                 self.rec.stop()
         finally:
+            self.ov.close()
             release_all()
             self.root.destroy()
 
