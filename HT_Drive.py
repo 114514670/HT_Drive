@@ -821,15 +821,32 @@ class Pill:
         self.enabled = True
         self.hover = False
         self.tag = f"p{id(self)}"
+        self._poly = None
+        self._txt = None
         cv.tag_bind(self.tag, "<Enter>", lambda e: self._hov(True))
         cv.tag_bind(self.tag, "<Leave>", lambda e: self._hov(False))
         cv.tag_bind(self.tag, "<Button-1>", lambda e: self.cmd()
                     if self.enabled else None)
         self.draw()
 
+    def _colors(self):
+        if not self.enabled:
+            return OFF_BG, OFF_FG
+        if self.kind == "filled":
+            return (PRIMARY_DARK if self.hover else PRIMARY), ON_PRIMARY
+        return ("#DCD1EE" if self.hover else TONAL), ON_TONAL
+
     def _hov(self, v):
+        # 只改颜色, 不删除重建: 删除重建会让鼠标下的图元反复触发 Enter/Leave 死循环
+        if self.hover == v:
+            return
         self.hover = v
-        self.draw()
+        bg, fg = self._colors()
+        try:
+            self.cv.itemconfigure(self._poly, fill=bg)
+            self.cv.itemconfigure(self._txt, fill=fg)
+        except Exception:
+            pass
 
     def set(self, text=None, enabled=None, kind=None):
         if text is not None:
@@ -844,15 +861,10 @@ class Pill:
         cv = self.cv
         cv.delete(self.tag)
         x0, y0, x1, y1 = self.box
-        if not self.enabled:
-            bg, fg = OFF_BG, OFF_FG
-        elif self.kind == "filled":
-            bg, fg = (PRIMARY_DARK if self.hover else PRIMARY), ON_PRIMARY
-        else:
-            bg, fg = ("#DCD1EE" if self.hover else TONAL), ON_TONAL
-        rr(cv, x0, y0, x1, y1, (y1 - y0) // 2, bg, tag=self.tag)
-        cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=self.text, fill=fg,
-                       font=(FONT, 12, "bold"), tags=self.tag)
+        bg, fg = self._colors()
+        self._poly = rr(cv, x0, y0, x1, y1, (y1 - y0) // 2, bg, tag=self.tag)
+        self._txt = cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=self.text,
+                                   fill=fg, font=(FONT, 12, "bold"), tags=self.tag)
 
 
 class Toggle:
