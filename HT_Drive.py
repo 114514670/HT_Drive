@@ -1,18 +1,16 @@
 # -*- coding: utf-8 -*-
 r"""
 小地图循迹 LCC (合并版) — 只做三件事:
-  1) 只截屏幕左上角小地图区域, 按色号精确识别: 蓝线 / 灰路 / 玩家箭头
+  1) 只截屏幕左上角小地图区域, 按色号精确识别: 蓝导航线 / 黄任务线 / 玩家箭头
   2) 识别到什么就叠加层画什么 (原始像素位置, 不做坐标换算)
   3) 只控 A/D 转向: 箭头方向对齐路线方向; 严格模式额外把车拉回线上
 
 不做的: 智能驾驶 / AEB / AES / AE 标注 / 主画面障碍识别 / 油门刹车
 油门刹车永远归你, 自动只碰 A 和 D 两个键。
 
-色号 (RGB):
-  规划蓝线  15,212,255
-  灰色路网  85,87,85
-  箭头本体  白 255,255,255 -> 黄渐变 (运行时自校准)
-  尾部圆点  最深的黄色 (运行时自校准, 落在尾部凹口里)
+色号 (RGB, 只认这两种路线, 其他一律不识别):
+  蓝导航线  #0FD4FF = 15,212,255
+  黄任务线  #DBBF0A = 219,191,10
 
 开关:
   平行行驶   关=严格贴线(横向纠偏)   开=只对齐方向, 不拉回车道
@@ -314,15 +312,16 @@ class MiniMap:
         self.center = (0.2820 * W, 0.2740 * H)
         self.radius = 0.2250 * H
 
-    # --- 严格色号: 默认逐通道完全相等, 不认"相近色" ---
-    # 规划蓝线 RGB(15,212,255) -> BGR(255,212,15); 灰色路网 RGB(85,87,85)
+    # --- 严格色号: 默认逐通道完全相等, 只认这两种路线 ---
+    # 蓝导航线 RGB(15,212,255) -> BGR(255,212,15)
+    # 黄任务线 RGB(219,191,10) -> BGR(10,191,219)
     def _masks(self, roi):
         t = 1 if self.tol else 0
-        blue = cv2.inRange(roi, np.array([255 - t, 212 - t, 15 - t], np.uint8),
+        blue = cv2.inRange(roi, np.array([255 - t, 212 - t, max(0, 15 - t)], np.uint8),
                            np.array([255, 212 + t, 15 + t], np.uint8))
-        grey = cv2.inRange(roi, np.array([85 - t, 87 - t, 85 - t], np.uint8),
-                           np.array([85 + t, 87 + t, 85 + t], np.uint8))
-        return blue, grey
+        yellow = cv2.inRange(roi, np.array([max(0, 10 - t), 191 - t, 219 - t], np.uint8),
+                             np.array([10 + t, 191 + t, 219 + t], np.uint8))
+        return blue, yellow
 
     # --- 箭头: HSV 黄度 + 亮度渐变, 不依赖某个精确色号 ---
     def _arrow(self, roi, cx, cy, r):
@@ -412,25 +411,27 @@ class MiniMap:
         """返回 dict: 路线点/箭头/目标/偏差/源"""
         out = {"ok": False, "src": "无", "route": [], "dot": None, "tip": None,
                "head": None, "target": None, "err": None, "tangent": None,
-               "n_blue": 0, "n_grey": 0, "center": (0, 0), "radius": 0}
+               "n_blue": 0, "n_yellow": 0, "center": (0, 0), "radius": 0}
         self._disc(roi)
         cx, cy = self.center
         R = self.radius
         out["center"] = (cx, cy)
         out["radius"] = R
 
-        blue, grey = self._masks(roi)
+        blue, yellow = self._masks(roi)
         out["n_blue"] = cv2.countNonZero(blue)
-        out["n_grey"] = cv2.countNonZero(grey)
+        out["n_yellow"] = cv2.countNonZero(yellow)
         road = blue
         out["src"] = "蓝线"
         if out["n_blue"] < 30:
-            if out["n_grey"] < 40:
+            if out["n_yellow"] < 30:
+                out["src"] = "无"
                 self.heading = None
+                self._last_dot = None
                 self._r_hist.clear()
                 return out
-            road = grey
-            out["src"] = "灰路"
+            road = yellow
+            out["src"] = "黄线"
 
         res = self._arrow(roi, cx, cy, max(16.0, 0.96 * R))
         if res is None:
@@ -566,7 +567,7 @@ class LCC(threading.Thread):
                      "route": np.zeros((0, 2), np.float32), "dot": None,
                      "tip": None, "target": None, "center": (0, 0),
                      "radius": 0, "fps": 0.0, "bb": (0, 0, 0, 0),
-                     "n_blue": 0, "n_grey": 0, "manual": False}
+                     "n_blue": 0, "n_yellow": 0, "manual": False}
         self._ema = None
         self._pwm_t = 0.0
         self._fg = True
@@ -798,9 +799,9 @@ class Overlay:
                        (0, 212, 255, 255), 1)
         e = s.get("err")
         src = s.get("src")
-        tag = "BLUE" if src == "蓝线" else ("GREY" if src == "灰路" else "--")
-        txt = "%s  B%d G%d  %s  %.0ffps" % (
-            tag, s.get("n_blue", 0), s.get("n_grey", 0),
+        tag = "BLUE" if src == "蓝线" else ("YELLOW" if src == "黄线" else "--")
+        txt = "%s  B%d Y%d  %s  %.0ffps" % (
+            tag, s.get("n_blue", 0), s.get("n_yellow", 0),
             ("%+.1fdeg" % e) if e is not None else "no-err",
             s.get("fps", 0.0))
         cv2.putText(buf, txt, (8, buf.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX,
@@ -1066,7 +1067,7 @@ class App:
                     if bb and bb[2] > 0:
                         snap = {k: t.get(k) for k in (
                             "route", "dot", "tip", "target", "err", "src",
-                            "n_blue", "n_grey", "fps")}
+                            "n_blue", "n_yellow", "fps")}
                         self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
                 else:
                     self.ov.hide()
@@ -1075,7 +1076,7 @@ class App:
                 head = t.get("head")
                 self._state(
                     "● 循迹中",
-                    f"路线 {t['src']} · 蓝 {t['n_blue']} · 灰 {t['n_grey']} · "
+                    f"路线 {t['src']} · 蓝 {t['n_blue']} · 黄 {t['n_yellow']} · "
                     f"{t['fps']:.0f}fps\n"
                     f"箭头 {('%.1f°' % head) if head is not None else '--'} · "
                     f"偏差 {('%.1f°' % e) if e is not None else '--'}"
@@ -1086,7 +1087,7 @@ class App:
                     if bb and bb[2] > 0:
                         snap = {k: t.get(k) for k in (
                             "route", "dot", "tip", "target", "err", "src",
-                            "n_blue", "n_grey", "fps")}
+                            "n_blue", "n_yellow", "fps")}
                         self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
                 else:
                     self.ov.hide()
