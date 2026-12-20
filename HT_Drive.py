@@ -302,6 +302,7 @@ class MiniMap:
         self.tol = 0
         self.heading = None
         self._last_dot = None
+        self._r_hist = {}
         self._pending = None
         self._pending_n = 0
         self.center = (0.0, 0.0)
@@ -313,20 +314,14 @@ class MiniMap:
         self.center = (0.2820 * W, 0.2740 * H)
         self.radius = 0.2250 * H
 
-    # --- 色相匹配: 不再要求像素和色号完全一致 ---
-    # 游戏缩放/抗锯齿会把 (15,212,255) 洗成几十种近似色, 精确比对几乎必然失败
+    # --- 严格色号: 默认逐通道完全相等, 不认"相近色" ---
+    # 规划蓝线 RGB(15,212,255) -> BGR(255,212,15); 灰色路网 RGB(85,87,85)
     def _masks(self, roi):
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        wide = 1 if self.tol else 0
-        hs = 12 if wide else 7
-        blue = cv2.inRange(hsv, np.array([97 - hs, 110, 100], np.uint8),
-                           np.array([97 + hs, 255, 255], np.uint8))
-        gs = 12 if wide else 7
-        grey = cv2.inRange(hsv, np.array([0, 0, max(0, 87 - gs)], np.uint8),
-                           np.array([179, 22, 87 + gs], np.uint8))
-        k = np.ones((3, 3), np.uint8)
-        blue = cv2.morphologyEx(blue, cv2.MORPH_CLOSE, k)
-        grey = cv2.morphologyEx(grey, cv2.MORPH_CLOSE, k)
+        t = 1 if self.tol else 0
+        blue = cv2.inRange(roi, np.array([255 - t, 212 - t, 15 - t], np.uint8),
+                           np.array([255, 212 + t, 15 + t], np.uint8))
+        grey = cv2.inRange(roi, np.array([85 - t, 87 - t, 85 - t], np.uint8),
+                           np.array([85 + t, 87 + t, 85 + t], np.uint8))
         return blue, grey
 
     # --- 箭头: HSV 黄度 + 亮度渐变, 不依赖某个精确色号 ---
@@ -364,9 +359,14 @@ class MiniMap:
             gx, gy = ce[i][0] + x0, ce[i][1] + y0
             if math.hypot(gx - cx, gy - cy) > self.radius:
                 continue
-            # 上一帧位置优先(时间跟踪), 首帧靠圆心近的优先
-            ref = self._last_dot if self._last_dot is not None else (cx, cy)
-            score = math.hypot(gx - ref[0], gy - ref[1]) - a * 0.02
+            # 上一帧位置优先(时间跟踪), 跳太远的块直接排除, 避免帧间换目标
+            if self._last_dot is not None:
+                dd = math.hypot(gx - self._last_dot[0], gy - self._last_dot[1])
+                if dd > 0.4 * self.radius:
+                    continue
+                score = dd - a * 0.02
+            else:
+                score = math.hypot(gx - cx, gy - cy) - a * 0.02
             if best is None or score < best[0]:
                 best = (score, i, gx, gy)
         if best is None:
@@ -427,6 +427,7 @@ class MiniMap:
         if out["n_blue"] < 30:
             if out["n_grey"] < 40:
                 self.heading = None
+                self._r_hist.clear()
                 return out
             road = grey
             out["src"] = "灰路"
@@ -457,7 +458,7 @@ class MiniMap:
             else:
                 self._pending = None
                 self._pending_n = 0
-                self.heading = wrap180(self.heading + 0.45 * diff)
+                self.heading = wrap180(self.heading + 0.28 * diff)
         out["tip"] = tip
         return self._finish(out, self.heading, dot, tip, road)
 
@@ -505,9 +506,13 @@ class MiniMap:
         pts, angs, rads = [], [], []
         for bi in np.unique(bins):
             sel = bins == bi
-            if int(sel.sum()) < 2:
+            if int(sel.sum()) < 1:
                 continue
             r_med = float(np.median(rad[sel]))
+            prev = self._r_hist.get(int(bi))
+            if prev is not None:
+                r_med = 0.7 * prev + 0.3 * r_med     # 跨帧平滑, 点不再来回跳
+            self._r_hist[int(bi)] = r_med
             a_med = float(np.median(ang[sel]))
             ar = math.radians(a_med)
             pts.append((dot[0] + r_med * math.sin(ar),
@@ -771,6 +776,9 @@ class Overlay:
 
     def _paint(self, buf, s):
         pts = s.get("route")
+        if pts is not None and len(pts) >= 3:
+            arr = np.array([[int(a), int(b)] for a, b in pts], np.int32)
+            cv2.polylines(buf, [arr], False, (77, 77, 255, 255), 1, cv2.LINE_AA)
         if pts is not None and len(pts):
             step = max(1, len(pts) // 200)
             for px, py in pts[::step]:
@@ -951,7 +959,7 @@ class App:
                           self.toggle_run)
         self.tg_par = Toggle(cv, 276, "平行行驶（只对齐方向, 不拉回车道）",
                              False, lambda v: self.opts.update(parallel=v))
-        self.tg_tol = Toggle(cv, 320, "识别放宽（色号有偏差时打开）", False,
+        self.tg_tol = Toggle(cv, 320, "识别放宽（每通道允许 ±1 色差）", False,
                              lambda v: self.opts.update(tol=v))
         self.tg_ov = Toggle(cv, 364, "叠加层（把识别结果画在游戏上）", True,
                             self._toggle_overlay)
