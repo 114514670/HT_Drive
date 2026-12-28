@@ -14,3 +14,4 @@ dist/
 驾驶数据/
 CREDENTIALS*
 CREDENTIALS_DO_NOT_COMMIT.md
+bench_out/

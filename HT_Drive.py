@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 r"""
 小地图循迹 LCC (合并版) — 只做三件事:
-  1) 只截屏幕左上角小地图区域, 按色号精确识别: 蓝导航线 / 黄任务线 / 玩家箭头
+  1) 只截屏幕左上角小地图区域, 只在小地图圆盘内识别: 蓝导航线 / 灰线道路 / 玩家箭头
   2) 识别到什么就叠加层画什么 (原始像素位置, 不做坐标换算)
-  3) 只控 A/D 转向: 箭头方向对齐路线方向; 严格模式额外把车拉回线上
+  3) 只控 A/D 转向: 纯追踪贴合路线中线, 横向偏移一起纠
 
 不做的: 智能驾驶 / AEB / AES / AE 标注 / 主画面障碍识别 / 油门刹车
 油门刹车永远归你, 自动只碰 A 和 D 两个键。
 
-色号 (RGB, 只认这两种路线, 其他一律不识别):
-  蓝导航线  #0FD4FF = 15,212,255
-  黄任务线  #DBBF0A = 219,191,10
+色号不再写死: 每一帧都用当前画面自己的数据重新标定
+  背景电平  圆盘内 V 的 35 分位
+  灰线电平  圆盘内低饱和像素 V 的众数 (灰线本身就是中性灰, 天然是白平衡参考)
+  导航线    圆盘内青蓝色簇的 H/S/V 中位 (蓝) 或高饱和黄簇 (任务线)
+  箭头      圆盘内暖色高亮簇的 H/S/V 中位
+参照不存在就直接判"没有", 不用任何固定色值兜底。
 
 开关:
-  平行行驶   关=严格贴线(横向纠偏)   开=只对齐方向, 不拉回车道
-  色号偏移   关=只认完全相同的色号   开=允许每通道 ±1
+  平行行驶   关=严格贴线(纯追踪 + 横向纠偏)   开=只对齐方向, 不拉回车道
+  识别放宽   关=容差按本帧簇内离散度   开=容差 ×1.6
   叠加层     把识别结果画在游戏画面上
 """
 import ctypes
@@ -294,78 +297,160 @@ class Grab:
 
 # ---------------- 小地图感知 ----------------
 class MiniMap:
-    """ROI 内全是色号匹配, 没有任何 HSV 范围/形状阈值"""
+    """只在小地图圆盘内识别; 色号每帧自校准, 不依赖任何固定色值
+
+    每帧的参照全部来自当前画面:
+      bg    圆盘内 V 的 35 分位          -> 背景电平
+      gray  低饱和像素 V 的众数          -> 本帧灰线电平
+      blue  青蓝色簇的 H/S/V 中位        -> 本帧导航线色
+      arrow 暖色高亮簇的 H/S/V 中位      -> 本帧箭头色
+    参照取不到 (这一帧没有灰线/没有蓝线) 就判"没有", 绝不用固定色值兜底。
+    """
+
+    # 圆盘几何: 1920x1080 实机实测, 落在 ROI(0.25W x 0.45H -> 480x486) 内
+    #   圆心 (156.5, 138) 半径 102  ->  比例 (0.3260W, 0.2839H) / 0.2099H
+    GEO = (0.3260, 0.2839, 0.2099)
 
     def __init__(self):
-        self.tol = 0
+        self.tol = 0                 # 界面「识别放宽」占位, 生效时容差 ×1.6
         self.heading = None
         self._last_dot = None
-        self._r_hist = {}
+        self._tgt = None             # 目标点跨帧平滑 (以箭头为极点的 半径/方位角)
+        self._ct = 0.0
         self._pending = None
         self._pending_n = 0
         self.center = (0.0, 0.0)
         self.radius = 1.0
+        self._dm = None
+        self.cal = {"bg": 0.0, "gray": 0.0, "blue": (0, 0, 0),
+                    "yellow": (0, 0, 0), "arrow": (0, 0, 0)}
 
-    # --- 圆心: 实测 1920x1080 时 ROI 480x486 -> (135,133) r≈110 ---
-    def _disc(self, roi):
-        H, W = roi.shape[:2]
-        self.center = (0.2820 * W, 0.2740 * H)
-        self.radius = 0.2250 * H
+    # ---------- 每帧自校准 + 三种路线掩膜 ----------
+    @staticmethod
+    def _drop_blobs(mask, max_side=26, fill=0.55, min_aspect=0.0):
+        """去掉图标/方块状建筑: 路线是细长线, 填充率低/长宽比大
 
-    # --- 严格色号: 默认逐通道完全相等, 只认这两种路线 ---
-    # 蓝导航线 RGB(15,212,255) -> BGR(255,212,15)
-    # 黄任务线 RGB(219,191,10) -> BGR(10,191,219)
-    def _masks(self, roi):
-        t = 1 if self.tol else 0
-        blue = cv2.inRange(roi, np.array([255 - t, 212 - t, max(0, 15 - t)], np.uint8),
-                           np.array([255, 212 + t, 15 + t], np.uint8))
-        yellow = cv2.inRange(roi, np.array([max(0, 10 - t), 191 - t, 219 - t], np.uint8),
-                             np.array([10 + t, 191 + t, 219 + t], np.uint8))
-        return blue, yellow
+        max_side/fill  小尺寸实心块 -> 圆形图标
+        min_aspect     方块状建筑 (面积大、长宽比小) 也去掉
+        """
+        n, lab, st, _ce = cv2.connectedComponentsWithStats(mask, 8)
+        out = np.zeros_like(mask)
+        for i in range(1, n):
+            a = int(st[i, cv2.CC_STAT_AREA])
+            w = int(st[i, cv2.CC_STAT_WIDTH])
+            h = int(st[i, cv2.CC_STAT_HEIGHT])
+            if a < 10:
+                continue
+            ar = a / float(max(1, w * h))
+            asp = max(w, h) / float(max(1, min(w, h)))
+            if max(w, h) <= max_side and ar > fill:
+                continue            # 圆形/方形图标
+            if min_aspect and asp < min_aspect and ar > 0.5:
+                continue            # 方块状建筑
+            out[lab == i] = 255
+        return out
 
-    # --- 箭头: HSV 黄度 + 亮度渐变, 不依赖某个精确色号 ---
-    def _arrow(self, roi, cx, cy, r):
-        x0 = int(max(0, cx - r))
-        x1 = int(min(roi.shape[1], cx + r))
-        y0 = int(max(0, cy - r))
-        y1 = int(min(roi.shape[0], cy + r))
-        win = roi[y0:y1, x0:x1]
-        if win.size == 0:
+    def _masks(self, roi, dm):
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        hc = hsv[:, :, 0].astype(np.int16)      # H 要按有符号算差, 避免 0/179 回绕
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        k = 1.6 if self.tol else 1.0
+
+        bg = float(np.percentile(v[dm], 35))
+        self.cal["bg"] = bg
+
+        # --- 灰线: 中性灰, 比背景亮 ---
+        neu = dm & (s <= 26) & (v > bg + 14) & (v < 205)
+        gray = None
+        gray_all = neu.astype(np.uint8) * 255      # 全灰层 (兜底时才做形状过滤)
+        if int(np.count_nonzero(neu)) >= 60:
+            vv = v[neu]
+            hist = np.bincount((vv >> 2).astype(np.int32), minlength=64)
+            kb = int(np.argmax(hist))
+            g_lev = kb * 4 + 1
+            self.cal["gray"] = float(g_lev)
+            band = int(round(15 * k))
+            sel = neu & (np.abs(v.astype(np.int16) - g_lev) <= band)
+            if int(np.count_nonzero(sel)) >= 40:
+                gray = sel.astype(np.uint8) * 255
+        if gray is not None:
+            # 建筑是成片的方块, 道路是细长带; 长宽比/填充率把方块挡掉
+            gray = self._drop_blobs(gray, max_side=45, fill=0.55, min_aspect=1.9)
+
+        # --- 蓝导航线: 圆盘内青蓝色簇 ---
+        cyan = dm & (hc >= 80) & (hc <= 120) & (s >= 90) & (v >= 110)
+        blue = None
+        if int(np.count_nonzero(cyan)) >= 25:
+            h0 = int(np.median(hc[cyan]))
+            s0 = float(np.percentile(s[cyan], 75))
+            v0 = float(np.percentile(v[cyan], 85))
+            self.cal["blue"] = (h0 * 2, int(s0), int(v0))
+            blue = (dm & (np.abs(hc - h0) <= int(round(13 * k)))
+                    & (s >= max(55, s0 - 90))
+                    & (v >= max(80, 0.55 * v0))).astype(np.uint8) * 255
+            blue = self._drop_blobs(blue)
+
+        # --- 黄任务线: 高饱和黄, 和奶油色箭头 (S≈106) 分得开 ---
+        yc = dm & (hc >= 10) & (hc <= 40) & (s >= 170) & (v >= 150)
+        yellow = None
+        if int(np.count_nonzero(yc)) >= 30:
+            h0 = int(np.median(hc[yc]))
+            self.cal["yellow"] = (h0 * 2, int(np.percentile(s[yc], 60)),
+                                  int(np.percentile(v[yc], 60)))
+            yellow = (dm & (np.abs(hc - h0) <= int(round(11 * k)))
+                      & (s >= 145) & (v >= 125)).astype(np.uint8) * 255
+            yellow = self._drop_blobs(yellow)
+
+        return blue, yellow, gray, gray_all, hsv
+
+    # ---------- 箭头 (暖色高亮簇, 每帧自校准) ----------
+    def _arrow(self, roi, dm, hsv):
+        hc = hsv[:, :, 0].astype(np.int16)
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        r = self.radius
+        # 找本帧的暖色高亮簇 (箭头/地图图标都在里面, 下面按形状和饱和度再筛)
+        warm = dm & (hc >= 10) & (hc <= 45) & (s >= 30) & (s <= 200) & (v >= 190)
+        if int(np.count_nonzero(warm)) < 30:
             return None
-        hsv = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)
-        # 实测箭头: 主体 RGB(255,231,149) S≈106 / 尾点 RGB(255,222,114) S≈141
-        # 比地图图标(橙黄, S 常>180)淡得多, 用 S 上限把它们挡掉
-        m = cv2.inRange(hsv, np.array([16, 45, 175], np.uint8),
-                        np.array([30, 168, 255], np.uint8))
+        h0 = int(np.median(hc[warm]))
+        s0 = float(np.percentile(s[warm], 60))
+        v0 = float(np.percentile(v[warm], 60))
+        self.cal["arrow"] = (h0 * 2, int(s0), int(v0))
+        m = (dm & (np.abs(hc - h0) <= 11)
+             & (s >= max(25.0, s0 - 45.0)) & (s <= min(220.0, s0 + 50.0))
+             & (v >= max(190.0, 0.85 * v0))).astype(np.uint8) * 255
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        if cv2.countNonZero(m) < 40:
+        if cv2.countNonZero(m) < 30:
             return None
         n, lab, st, ce = cv2.connectedComponentsWithStats(m, 8)
+        cx, cy = self.center
         best = None
         for i in range(1, n):
             a = int(st[i, cv2.CC_STAT_AREA])
-            if a < 55 or a > 700:
+            if a < 45 or a > 900:
                 continue
             w = int(st[i, cv2.CC_STAT_WIDTH])
-            h = int(st[i, cv2.CC_STAT_HEIGHT])
-            if w < 6 or h < 6 or max(w, h) > 4 * min(w, h):
+            hh = int(st[i, cv2.CC_STAT_HEIGHT])
+            if w < 5 or hh < 5 or max(w, hh) > 4 * min(w, hh):
                 continue
-            # 地图图标是饱和橙黄(S 到 255), 箭头最饱和也只有 ~145
-            s_hi = float(np.percentile(hsv[lab == i][:, 1], 92))
-            if s_hi > 172:
+            # 地图图标是饱和橙黄, 箭头最饱和也就 ~145; 用块内 S 高分位挡掉
+            s_hi = float(np.percentile(s[lab == i], 88))
+            if s_hi > 180:
                 continue
-            gx, gy = ce[i][0] + x0, ce[i][1] + y0
-            if math.hypot(gx - cx, gy - cy) > self.radius:
+            gx, gy = ce[i][0], ce[i][1]
+            dd = (gx - cx) ** 2 + (gy - cy) ** 2
+            if dd > r * r:
                 continue
-            # 上一帧位置优先(时间跟踪), 跳太远的块直接排除, 避免帧间换目标
             if self._last_dot is not None:
-                dd = math.hypot(gx - self._last_dot[0], gy - self._last_dot[1])
-                if dd > 0.4 * self.radius:
+                dl = math.hypot(gx - self._last_dot[0], gy - self._last_dot[1])
+                if dl > 0.45 * r:
                     continue
-                score = dd - a * 0.02
+                score = dl - a * 0.02
             else:
-                score = math.hypot(gx - cx, gy - cy) - a * 0.02
+                score = math.sqrt(dd) - a * 0.02
             if best is None or score < best[0]:
                 best = (score, i, gx, gy)
         if best is None:
@@ -378,7 +463,7 @@ class MiniMap:
         mx, my = float(xs.mean()), float(ys.mean())
         cxx = xs.astype(np.float32) - mx
         cyy = ys.astype(np.float32) - my
-        # 朝向: 箭头=三角形, 窄的那一端是尖端。用主轴两端垂直宽度判断
+        # 朝向: 三角形窄的一端是尖端
         cov = np.cov(np.column_stack((cxx, cyy)).T)
         ev, evec = np.linalg.eigh(cov)
         vx = float(evec[0, int(np.argmax(ev))])
@@ -391,9 +476,8 @@ class MiniMap:
         w_hi = float(np.std(q[hi])) if hi.any() else 0.0
         if abs(w_hi - w_lo) > 0.2:
             if w_lo < w_hi:
-                vx, vy = -vx, -vy      # 窄端在 -t 侧
+                vx, vy = -vx, -vy
         else:
-            # 太对称: 用离质心最远的像素(尖端/尾点二选一, 结合宽度再定)
             far = np.argsort(-(cxx * cxx + cyy * cyy))[:max(1, len(xs) // 8)]
             fx, fy = float(cxx[far].mean()), float(cyy[far].mean())
             if fx * vx + fy * vy < 0:
@@ -402,44 +486,186 @@ class MiniMap:
         if ln < 1e-6:
             return None
         vx, vy = vx / ln, vy / ln
-        dot = (x0 + mx, y0 + my)
+        dot = (mx, my)
         self._last_dot = dot
-        tip = (dot[0] + vx * 9.0, dot[1] + vy * 9.0)
+        tip = (dot[0] + vx * 10.0, dot[1] + vy * 10.0)
         return dot, tip, bearing(vx, vy)
 
+    # ---------- 路线中线: 距离变换脊线 + 沿路走 ----------
+    @staticmethod
+    def _ridge(mask):
+        d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+        if float(d.max()) < 1.30:
+            return None
+        dmx = cv2.dilate(d, np.ones((3, 3), np.uint8))
+        rid = (d >= dmx - 1e-4) & (d >= 1.90) & (d <= 10.0)
+        ys, xs = np.nonzero(rid)
+        if len(xs) < 6:
+            return None
+        return xs.astype(np.float32), ys.astype(np.float32)
+
+    def _track(self, mask, dot, head, max_off):
+        """从箭头脚下最近的脊线点出发, 沿路往前走出中线, 返回 dict
+
+        纯追踪的唯一输入: 中线路径 + 箭头位置/朝向。
+        横向偏移不需要单独算: 目标点永远在中线上, 箭头偏出去以后
+        目标方位角自然带着偏回来的分量。
+        """
+        got = self._ridge(mask)
+        if got is None:
+            return None
+        xs, ys = got
+        dx = xs - dot[0]
+        dy = ys - dot[1]
+        near = dx * dx + dy * dy
+        i0 = int(np.argmin(near))
+        if near[i0] > max_off * max_off:
+            return None
+        path = [np.array([xs[i0], ys[i0]], np.float32)]
+        pys, pxs = np.nonzero(mask)          # 注意: nonzero 返回 (行=y, 列=x)
+        pxs = pxs.astype(np.float32)
+        pys = pys.astype(np.float32)
+
+        def loc_dir(sx, sy, p, rad, ref_ang, prev_ang=None):
+            m = ((sx - p[0]) ** 2 + (sy - p[1]) ** 2) <= rad * rad
+            if int(m.sum()) < 4:
+                return None
+            q = np.column_stack((sx[m] - p[0], sy[m] - p[1])).astype(np.float32)
+            q = q - q.mean(axis=0)
+            w, vec = np.linalg.eigh(q.T @ q)
+            vx, vy = float(vec[0, int(np.argmax(w))]), float(vec[1, int(np.argmax(w))])
+            ang = bearing(vx, vy)
+            if abs(wrap180(ang - ref_ang)) > 90.0:
+                vx, vy = -vx, -vy
+                ang = wrap180(ang + 180.0)
+            if prev_ang is not None and abs(wrap180(ang - prev_ang)) > 50.0:
+                return None
+            n = math.hypot(vx, vy)
+            if n < 1e-6:
+                return None
+            return (vx / n, vy / n), ang
+
+        # 初始方向: 先用路面像素 (细线/被箭头挡出洞时脊线会分成两瓣, 用它反而偏)
+        d0 = loc_dir(pxs, pys, path[0], max(18.0, 0.22 * self.radius), head)
+        if d0 is None:
+            d0 = loc_dir(xs, ys, path[0], max(14.0, 0.14 * self.radius), head)
+        if d0 is None:
+            return None
+        vec = np.array(d0[0], np.float32)
+        ang = d0[1]
+        step = max(4.5, 0.05 * self.radius)
+        w_perp = max(6.0, 0.12 * self.radius)     # 横向搜索半宽
+        cxt, cyt = self.center
+        miss = 0
+        for _ in range(28):
+            proj = path[-1] + vec * step
+            if (proj[0] - cxt) ** 2 + (proj[1] - cyt) ** 2 > (0.95 * self.radius) ** 2:
+                break
+            rx = pxs - proj[0]
+            ry = pys - proj[1]
+            fwd = rx * vec[0] + ry * vec[1]           # 沿行驶方向
+            per = -rx * vec[1] + ry * vec[0]          # 右手法向
+            # 垂直条带里取横向中位偏移: 箭头把路面挡出洞时也能立刻回到路中
+            m = (np.abs(fwd) <= step * 0.85) & (np.abs(per) <= w_perp)
+            if int(m.sum()) >= 4:
+                off = float(np.median(per[m]))
+                p = proj + np.array([-vec[1], vec[0]], np.float32) * off
+                nv = p - path[-1]
+                nn = float(np.hypot(nv[0], nv[1]))
+                if nn > 1e-3:
+                    nv = nv / nn
+                    if abs(wrap180(bearing(nv[0], nv[1]) - ang)) <= 40.0:
+                        vec = 0.6 * vec + 0.4 * nv
+                        ln = math.hypot(vec[0], vec[1])
+                        vec = np.array([vec[0] / ln, vec[1] / ln], np.float32)
+                        ang = bearing(vec[0], vec[1])
+                miss = 0
+            else:
+                miss += 1
+                if miss >= 2:
+                    break
+                p = proj
+            path.append(p)
+        path = np.array(path, np.float32)
+        if len(path) < 2:
+            return None
+        cum = np.concatenate(([0.0], np.cumsum(
+            np.hypot(path[1:, 0] - path[:-1, 0], path[1:, 1] - path[:-1, 1]))))
+        if cum[-1] < 0.22 * self.radius:
+            return None         # 只走出一两步: 没有可用的前方路线
+        # 横向偏移: 用箭头前方一段中线 (离开箭头自身遮挡) 拟合直线, 再算垂距
+        # 箭头把路面挡出一个洞时, 紧贴箭头那一小段脊线会偏向路缘, 不能用来量偏差
+        j = int(np.searchsorted(cum, 0.30 * self.radius))
+        j = min(j, len(path) - 1)
+        k0, k1 = max(0, j - 1), min(len(path), j + 4)
+        p = path[k0:k1]
+        if len(p) < 2 or k1 - k0 < 2:
+            return None
+        q = p - p.mean(axis=0)
+        w2, vec2 = np.linalg.eigh(q.T @ q)
+        dv = vec2[:, int(np.argmax(w2))]
+        if abs(wrap180(bearing(float(dv[0]), float(dv[1])) - ang)) > 90.0:
+            dv = -dv
+        rgt = (-float(dv[1]), float(dv[0]))
+        mx, my = float(p[:, 0].mean()), float(p[:, 1].mean())
+        ct = (dot[0] - mx) * rgt[0] + (dot[1] - my) * rgt[1]
+        # 前视点: 沿中线走 0.42R (纯追踪)
+        look = 0.42 * self.radius
+        it = int(np.searchsorted(cum, look))
+        it = min(max(it, 0), len(path) - 1)
+        tgt = path[it]
+        return {"path": path, "tgt": (float(tgt[0]), float(tgt[1])),
+                "ct": float(ct), "tan": bearing(float(dv[0]), float(dv[1])),
+                "dir": (float(vec[0]), float(vec[1]))}
+
     def update(self, roi):
-        """返回 dict: 路线点/箭头/目标/偏差/源"""
+        """只把圆盘那一小块裁出来算, 算完把坐标移回 ROI"""
+        h, w = roi.shape[:2]
+        fx, fy, fr = self.GEO
+        cx, cy, r = fx * w, fy * h, fr * h
+        x0 = max(0, int(cx - r * 1.08))
+        y0 = max(0, int(cy - r * 1.08))
+        x1 = min(w, int(cx + r * 1.08) + 1)
+        y1 = min(h, int(cy + r * 1.08) + 1)
+        out = self._run(roi[y0:y1, x0:x1], cx - x0, cy - y0, r)
+        out["center"] = (cx, cy)
+        out["radius"] = r
+        if x0 or y0:
+            for k in ("dot", "tip", "target"):
+                v = out[k]
+                if v is not None:
+                    out[k] = (v[0] + x0, v[1] + y0)
+            if len(out["route"]):
+                out["route"] = out["route"] + np.array([x0, y0], np.float32)
+        return out
+
+    def _run(self, roi, cx, cy, r):
+        """返回 dict: 路线中线/箭头/目标/偏差/横向偏移/本帧校准值"""
         out = {"ok": False, "src": "无", "route": [], "dot": None, "tip": None,
                "head": None, "target": None, "err": None, "tangent": None,
-               "n_blue": 0, "n_yellow": 0, "center": (0, 0), "radius": 0}
-        self._disc(roi)
-        cx, cy = self.center
-        R = self.radius
-        out["center"] = (cx, cy)
-        out["radius"] = R
+               "ct": None, "n_blue": 0, "n_yellow": 0, "n_gray": 0,
+               "center": (cx, cy), "radius": r, "cal": self.cal}
+        self.center = (cx, cy)
+        self.radius = r
+        hh, ww = roi.shape[:2]
+        if self._dm is None or self._dm.shape != (hh, ww):
+            yy, xx = np.ogrid[0:hh, 0:ww]
+            self._dm = ((xx - cx) ** 2 + (yy - cy) ** 2) <= (0.97 * r) ** 2
+        dm = self._dm
+        blue, yellow, gray, gray_all, hsv = self._masks(roi, dm)
+        out["n_blue"] = cv2.countNonZero(blue) if blue is not None else 0
+        out["n_yellow"] = cv2.countNonZero(yellow) if yellow is not None else 0
+        out["n_gray"] = cv2.countNonZero(gray_all) if gray_all is not None else 0
 
-        blue, yellow = self._masks(roi)
-        out["n_blue"] = cv2.countNonZero(blue)
-        out["n_yellow"] = cv2.countNonZero(yellow)
-        road = blue
-        out["src"] = "蓝线"
-        if out["n_blue"] < 30:
-            if out["n_yellow"] < 30:
-                out["src"] = "无"
-                self.heading = None
-                self._last_dot = None
-                self._r_hist.clear()
-                return out
-            road = yellow
-            out["src"] = "黄线"
-
-        res = self._arrow(roi, cx, cy, max(16.0, 0.96 * R))
-        if res is None:
+        arr = self._arrow(roi, dm, hsv)
+        if arr is None:
+            out["head"] = self.heading
             return out
-        dot, tip, raw_head = res
+        dot, tip, raw_head = arr
         out["dot"] = dot
+        out["tip"] = tip
 
-        # 方向平滑: 小幅变化直接跟随, 大跳变要连续两帧一致才认
+        # 朝向平滑: 小幅直接跟, 大跳变要连续两帧一致才认
         if self.heading is None:
             self.heading = raw_head
         else:
@@ -452,104 +678,74 @@ class MiniMap:
                     self._pending_n = 1
                 self._pending = raw_head
                 if self._pending_n < 2:
-                    return self._finish(out, self.heading, dot, tip, road)
+                    out["head"] = self.heading
+                    return out
                 self.heading = raw_head
                 self._pending = None
                 self._pending_n = 0
             else:
                 self._pending = None
                 self._pending_n = 0
-                self.heading = wrap180(self.heading + 0.28 * diff)
-        out["tip"] = tip
-        return self._finish(out, self.heading, dot, tip, road)
-
-    def _connected_road(self, road, dot):
-        """只保留与玩家所在位置连通的那段路线: 断开的另一段路(隧道/别的路段)不参与转向"""
-        n, lab, st, _ce = cv2.connectedComponentsWithStats(road, 8)
-        if n <= 1:
-            return None
-        x, y = int(dot[0]), int(dot[1])
-        r = int(max(8.0, 0.13 * self.radius))
-        x0, x1 = max(0, x - r), min(lab.shape[1], x + r + 1)
-        y0, y1 = max(0, y - r), min(lab.shape[0], y + r + 1)
-        if x1 <= x0 or y1 <= y0:
-            return None
-        keep = set(int(v) for v in np.unique(lab[y0:y1, x0:x1])) - {0}
-        keep = {k for k in keep if int(st[k, cv2.CC_STAT_AREA]) >= 30}
-        if not keep:
-            return None
-        return np.isin(lab, sorted(keep)).astype(np.uint8) * 255
-
-    def _finish(self, out, head, dot, tip, road):
+                self.heading = wrap180(self.heading + 0.30 * diff)
+        head = self.heading
         out["head"] = head
-        out["tip"] = tip
-        if len(np.nonzero(road)[0]) < 8:
+        r = self.radius
+
+        # 路线优先级: 蓝导航线 > 黄任务线 > 灰线道路
+        cands = []
+        if blue is not None and out["n_blue"] >= 25:
+            cands.append(("蓝线", blue, 0.45 * r))
+        if yellow is not None and out["n_yellow"] >= 30:
+            cands.append(("黄线", yellow, 0.45 * r))
+        if gray is not None:
+            cands.append(("灰线", gray, 0.35 * r))
+        tr = None
+        src = "无"
+        for name, m, off in cands:
+            tr = self._track(m, dot, head, off)
+            if tr is not None:
+                src = name
+                break
+        if tr is None and gray_all is not None:
+            tr = self._track(self._drop_blobs(gray_all, max_side=45, fill=0.55,
+                                             min_aspect=1.9), dot, head, 0.35 * r)
+            if tr is not None:
+                src = "灰线"
+        if tr is not None and src == "灰线" and abs(tr["ct"]) > 0.25 * r:
+            # 灰线离得太远多半是把建筑/图标当路了: 宁可不转
+            out["src"] = "灰线 偏离"
+            self._tgt = None
             return out
-        road = self._connected_road(road, dot)
-        if road is None:
-            out["src"] = out["src"] + " 不相连"
+        if tr is None:
+            out["src"] = "无路" if not cands else "%s 偏离" % cands[0][0]
+            self._tgt = None
+            self._ct = 0.0
             return out
-        ys, xs = np.nonzero(road)
-        if len(xs) < 8:
+
+        out["src"] = src
+        out["route"] = tr["path"]
+        out["ct"] = tr["ct"]
+        # 目标点在极坐标里做跨帧平滑, 转向不会一帧一跳
+        d = math.hypot(tr["tgt"][0] - dot[0], tr["tgt"][1] - dot[1])
+        a = bearing(tr["tgt"][0] - dot[0], tr["tgt"][1] - dot[1])
+        if self._tgt is None:
+            self._tgt = (d, a)
+        else:
+            pd, pa = self._tgt
+            self._tgt = (0.6 * pd + 0.4 * d, wrap180(pa + 0.4 * wrap180(a - pa)))
+        d, a = self._tgt
+        if abs(a - head) > 120.0:
             return out
-        R = self.radius
-        dx = xs.astype(np.float32) - dot[0]
-        dy = ys.astype(np.float32) - dot[1]
-        d = np.hypot(dx, dy)
-        m = (d > 0.10 * R) & (d < 0.95 * R)
-        if int(m.sum()) < 8:
+        tx = dot[0] + d * math.sin(math.radians(a))
+        ty = dot[1] - d * math.cos(math.radians(a))
+        # 目标必须在车头前方: 路线如果在身后 (已经开过头), 不乱打方向
+        hr = math.radians(head)
+        if (tx - dot[0]) * math.sin(hr) + (dot[1] - ty) * math.cos(hr) <= 0.5:
+            out["src"] = out["src"] + " 身后"
             return out
-        # 按极角每 6° 一档取中位半径: 点位稳定, 不会一帧一个样地闪
-        ang = np.degrees(np.arctan2(dx[m], -dy[m]))
-        rad = d[m]
-        step = 6.0
-        bins = np.floor((ang + 180.0) / step).astype(np.int32)
-        pts, angs, rads = [], [], []
-        for bi in np.unique(bins):
-            sel = bins == bi
-            if int(sel.sum()) < 1:
-                continue
-            r_med = float(np.median(rad[sel]))
-            prev = self._r_hist.get(int(bi))
-            if prev is not None:
-                r_med = 0.7 * prev + 0.3 * r_med     # 跨帧平滑, 点不再来回跳
-            self._r_hist[int(bi)] = r_med
-            a_med = float(np.median(ang[sel]))
-            ar = math.radians(a_med)
-            pts.append((dot[0] + r_med * math.sin(ar),
-                        dot[1] - r_med * math.cos(ar)))
-            angs.append(a_med)
-            rads.append(r_med)
-        if len(pts) < 3:
-            return out
-        pts = np.array(pts, np.float32)
-        rel = (np.array(angs, np.float32) - head + 180.0) % 360.0 - 180.0
-        front = np.abs(rel) <= 120.0
-        if int(front.sum()) < 3:
-            return out
-        out["route"] = pts[front]
-        rel_f = rel[front]
-        rad_f = np.array(rads, np.float32)[front]
-        # 目标必须是正前方、且距离够近的一段路; 都没有就直行, 不乱拐
-        near = (np.abs(rel_f) < 65.0) & (rad_f <= 0.72 * R)
-        if not near.any():
-            near = (np.abs(rel_f) < 40.0) & (rad_f <= 0.85 * R)
-        if not near.any():
-            return out
-        idx = np.where(near)[0]
-        j = idx[int(np.argmin(np.abs(rel_f[idx])))]
-        out["target"] = (float(pts[front][j][0]), float(pts[front][j][1]))
-        out["err"] = float(rel_f[j])
-        # 切线: 前方点集的回归方向
-        p = pts[front]
-        c = p - p.mean(axis=0)
-        cov = np.cov(c.T)
-        w, vec = np.linalg.eigh(cov)
-        t = vec[:, int(np.argmax(w))]
-        ta = bearing(float(t[0]), float(t[1]))
-        if abs(wrap180(ta - head)) > 90:
-            ta = wrap180(ta + 180)
-        out["tangent"] = ta
+        out["target"] = (tx, ty)
+        out["err"] = wrap180(a - head)
+        out["tangent"] = tr["tan"]
         out["ok"] = True
         return out
 
@@ -567,7 +763,8 @@ class LCC(threading.Thread):
                      "route": np.zeros((0, 2), np.float32), "dot": None,
                      "tip": None, "target": None, "center": (0, 0),
                      "radius": 0, "fps": 0.0, "bb": (0, 0, 0, 0),
-                     "n_blue": 0, "n_yellow": 0, "manual": False}
+                     "n_blue": 0, "n_yellow": 0, "n_gray": 0, "ct": None,
+                     "manual": False, "cal": {}}
         self._ema = None
         self._pwm_t = 0.0
         self._fg = True
@@ -608,16 +805,16 @@ class LCC(threading.Thread):
                 self.tele["bb"] = bb
 
                 if info["ok"]:
-                    err = info["err"]
-                    if self.opts["parallel"]:
-                        err = wrap180(info["tangent"] - info["head"])
+                    # 纯追踪: 目标点在中线上, 箭头一旦偏出去方位角就自带纠偏分量
+                    err = (wrap180(info["tangent"] - info["head"])
+                           if self.opts["parallel"] else info["err"])
                     self._ema = err if self._ema is None else (
-                        self._ema + 0.55 * wrap180(err - self._ema))
+                        self._ema + 0.5 * wrap180(err - self._ema))
                     e = self._ema
-                    dead = 8.0 if self.opts["parallel"] else 2.0
+                    dead = 7.0 if self.opts["parallel"] else 1.8
                     duty = 0.0
                     if abs(e) > dead:
-                        duty = min(0.85, (abs(e) - dead) / 26.0 + 0.12)
+                        duty = min(0.9, (abs(e) - dead) / 24.0 + 0.18)
                     self._pwm(e, duty)
                     self.tele["err"] = e
                 else:
@@ -648,26 +845,22 @@ class LCC(threading.Thread):
         return False
 
     def _pwm(self, err, duty):
-        """数字键做出比例转向: 120ms 一个周期"""
+        """数字键做出比例转向: 100ms 一个周期, 相位连续, 不会来回抖"""
         now = time.time()
         if duty <= 0.0:
             release_steer()
             self._pwm_t = now
             return
-        ph = (now - self._pwm_t) % 0.12
-        active = ph < 0.12 * duty
-        if err > 0:
-            if active:
-                key_down("d")
-                key_up("a")
-            else:
-                release_steer()
+        if self._pwm_t <= 0.0:
+            self._pwm_t = now
+        period = 0.10
+        ph = (now - self._pwm_t) % period
+        want = "d" if err > 0 else "a"
+        if ph < period * duty:
+            key_down(want)
+            key_up("a" if want == "d" else "d")
         else:
-            if active:
-                key_down("a")
-                key_up("d")
-            else:
-                release_steer()
+            release_steer()
 
     def stop(self):
         self.stop_evt.set()
@@ -776,15 +969,16 @@ class Overlay:
             user32.DestroyWindow(hwnd)
 
     def _paint(self, buf, s):
+        # 只画识别结果本身, 坐标直接用 ROI 像素, 不做任何换算
+        c = s.get("center")
+        r = s.get("radius")
+        if c and r:
+            cv2.circle(buf, (int(c[0]), int(c[1])), int(r),
+                       (90, 90, 90, 160), 1, cv2.LINE_AA)
         pts = s.get("route")
-        if pts is not None and len(pts) >= 3:
+        if pts is not None and len(pts) >= 2:
             arr = np.array([[int(a), int(b)] for a, b in pts], np.int32)
             cv2.polylines(buf, [arr], False, (77, 77, 255, 255), 1, cv2.LINE_AA)
-        if pts is not None and len(pts):
-            step = max(1, len(pts) // 200)
-            for px, py in pts[::step]:
-                cv2.rectangle(buf, (int(px), int(py)),
-                              (int(px) + 2, int(py) + 2), (77, 77, 255, 255), -1)
         dot = s.get("dot")
         tip = s.get("tip")
         if dot:
@@ -798,10 +992,15 @@ class Overlay:
             cv2.circle(buf, (int(tg[0]), int(tg[1])), 6,
                        (0, 212, 255, 255), 1)
         e = s.get("err")
-        src = s.get("src")
-        tag = "BLUE" if src == "蓝线" else ("YELLOW" if src == "黄线" else "--")
-        txt = "%s  B%d Y%d  %s  %.0ffps" % (
-            tag, s.get("n_blue", 0), s.get("n_yellow", 0),
+        src = s.get("src") or ""
+        tag = ("BLUE" if src.startswith("蓝") else
+               "YELLOW" if src.startswith("黄") else
+               "GRAY" if src.startswith("灰") else "--")
+        cal = s.get("cal") or {}
+        ct = s.get("ct")
+        txt = "%s G%d B%d ct%s %s %.0ffps" % (
+            tag, int(cal.get("gray", 0)), s.get("n_blue", 0),
+            ("%+.0f" % ct) if ct is not None else "--",
             ("%+.1fdeg" % e) if e is not None else "no-err",
             s.get("fps", 0.0))
         cv2.putText(buf, txt, (8, buf.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX,
@@ -960,7 +1159,7 @@ class App:
                           self.toggle_run)
         self.tg_par = Toggle(cv, 276, "平行行驶（只对齐方向, 不拉回车道）",
                              False, lambda v: self.opts.update(parallel=v))
-        self.tg_tol = Toggle(cv, 320, "识别放宽（每通道允许 ±1 色差）", False,
+        self.tg_tol = Toggle(cv, 320, "识别放宽（容差 ×1.6, 默认按本帧实测）", False,
                              lambda v: self.opts.update(tol=v))
         self.tg_ov = Toggle(cv, 364, "叠加层（把识别结果画在游戏上）", True,
                             self._toggle_overlay)
@@ -1067,18 +1266,22 @@ class App:
                     if bb and bb[2] > 0:
                         snap = {k: t.get(k) for k in (
                             "route", "dot", "tip", "target", "err", "src",
-                            "n_blue", "n_yellow", "fps")}
+                            "n_blue", "n_yellow", "n_gray", "ct", "cal",
+                            "center", "radius", "fps")}
                         self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
                 else:
                     self.ov.hide()
             else:
                 e = t.get("err")
                 head = t.get("head")
+                ct = t.get("ct")
+                cal = t.get("cal") or {}
                 self._state(
                     "● 循迹中",
-                    f"路线 {t['src']} · 蓝 {t['n_blue']} · 黄 {t['n_yellow']} · "
-                    f"{t['fps']:.0f}fps\n"
+                    f"路线 {t['src']} · 蓝 {t['n_blue']} · 灰 {t['n_gray']} · "
+                    f"灰电平 {cal.get('gray', 0):.0f} · {t['fps']:.0f}fps\n"
                     f"箭头 {('%.1f°' % head) if head is not None else '--'} · "
+                    f"横向 {('%+.1fpx' % ct) if ct is not None else '--'} · "
                     f"偏差 {('%.1f°' % e) if e is not None else '--'}"
                     f"{'  (不在游戏窗口)' if not self.lcc._fg else ''}",
                     PRIMARY)
@@ -1087,7 +1290,8 @@ class App:
                     if bb and bb[2] > 0:
                         snap = {k: t.get(k) for k in (
                             "route", "dot", "tip", "target", "err", "src",
-                            "n_blue", "n_yellow", "fps")}
+                            "n_blue", "n_yellow", "n_gray", "ct", "cal",
+                            "center", "radius", "fps")}
                         self.ov.show(bb[0], bb[1], bb[2], bb[3], snap)
                 else:
                     self.ov.hide()
