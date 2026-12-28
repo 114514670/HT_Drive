@@ -65,6 +65,19 @@ def analyze(frames, tag):
             "-" if out["err"] is None else "%.1f" % out["err"]),
             (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
         cv2.imwrite(os.path.join(OUT, "%s_%02d.png" % (tag, i)), vis)
+        # 箭头放大图: 用肉眼核对"尖端=朝向"是否成立
+        if out.get("dot"):
+            dx, dy = int(out["dot"][0]), int(out["dot"][1])
+            x0, y0 = max(0, dx - 20), max(0, dy - 20)
+            z = roi[y0:y0 + 40, x0:x0 + 40]
+            if z.size:
+                zb = cv2.resize(z, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST)
+                if out.get("tip"):
+                    cv2.arrowedLine(zb, ((dx - x0) * 8 + 4, (dy - y0) * 8 + 4),
+                                    (int((out["tip"][0] - x0) * 8),
+                                     int((out["tip"][1] - y0) * 8)),
+                                    (0, 255, 0), 2, tipLength=0.3)
+                cv2.imwrite(os.path.join(OUT, "%s_%02d_arrow.png" % (tag, i)), zb)
 
     ok = sum(1 for o in rows if o["ok"])
     heads = [o["head"] for o in rows if o["head"] is not None]
