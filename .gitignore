@@ -12,3 +12,5 @@ dist/
 *.exe
 调试/
 驾驶数据/
+CREDENTIALS*
+CREDENTIALS_DO_NOT_COMMIT.md
